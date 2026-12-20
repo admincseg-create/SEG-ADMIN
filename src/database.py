@@ -1,18 +1,48 @@
+import contextvars
 import json
 import os
 import re
 import sqlite3
 import threading
+import unicodedata
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from src.mineduc import MALLAS_MINEDUC
 
-DB_PATH = Path(__file__).resolve().parent.parent / "seg_admin.db"
+BASE_DB_DIR = Path(__file__).resolve().parent.parent
+DB_PATH = BASE_DB_DIR / "seg_admin.db"
 PG_SCHEMA = "seg_admin"
 
 _PG_POOL = None
 _PG_POOL_LOCK = threading.Lock()
+
+# Contexto por sesión/hilo para soportar múltiples colegios simultáneos sin cruces de datos
+_ACTIVE_SLUG_VAR: contextvars.ContextVar[str] = contextvars.ContextVar("seg_active_slug", default="colegio_1")
+
+
+def _normalizar_slug(texto: str) -> str:
+    txt = unicodedata.normalize("NFKD", str(texto or "")).encode("ascii", "ignore").decode("ascii").lower()
+    txt = re.sub(r"[^a-z0-9]+", "_", txt).strip("_")
+    if not txt:
+        txt = "colegio"
+    if txt[0].isdigit():
+        txt = f"c_{txt}"
+    return txt[:40]
+
+
+def establecer_colegio_activo(slug: str) -> str:
+    slug_limpio = _normalizar_slug(slug)
+    _ACTIVE_SLUG_VAR.set(slug_limpio)
+    return slug_limpio
+
+
+def obtener_slug_activo() -> str:
+    return _ACTIVE_SLUG_VAR.get()
+
+
+def obtener_esquema_activo() -> str:
+    return f"{PG_SCHEMA}_{obtener_slug_activo()}"
 
 
 def _obtener_database_url() -> str:
@@ -29,7 +59,7 @@ def _obtener_database_url() -> str:
                 return val
     except Exception:
         pass
-    secrets_path = Path(__file__).resolve().parent.parent / ".streamlit" / "secrets.toml"
+    secrets_path = BASE_DB_DIR / ".streamlit" / "secrets.toml"
     if secrets_path.exists():
         try:
             import tomllib
@@ -98,6 +128,7 @@ def _traducir_sql_sqlite_a_pg(sql: str) -> Tuple[str, bool]:
     quiere_id = (
         q_up.startswith("INSERT INTO PROFESORES ")
         or q_up.startswith("INSERT INTO ELECTIVOS ")
+        or q_up.startswith("INSERT INTO COLEGIOS ")
     ) and "RETURNING " not in q_up and "ON CONFLICT" not in q.upper()
     if quiere_id:
         q = q.rstrip(";") + " RETURNING id"
@@ -192,12 +223,153 @@ def _get_pg_pool():
         url = _obtener_database_url()
         _PG_POOL = psycopg2.pool.ThreadedConnectionPool(
             minconn=1,
-            maxconn=10,
+            maxconn=15,
             dsn=url,
             sslmode="require",
             connect_timeout=10,
         )
         return _PG_POOL
+
+
+def _abrir_pg_en_esquema(schema_name: str) -> _PgCompatConn:
+    pool = _get_pg_pool()
+    raw = pool.getconn()
+    try:
+        if raw.closed:
+            raise RuntimeError("closed")
+        with raw.cursor() as cur:
+            cur.execute(f'SET search_path TO "{schema_name}"')
+    except Exception:
+        pool.putconn(raw, close=True)
+        raw = pool.getconn()
+        with raw.cursor() as cur:
+            cur.execute(f'SET search_path TO "{schema_name}"')
+    return _PgCompatConn(pool, raw)
+
+
+def _asegurar_esquema_pg(schema_name: str) -> None:
+    pool = _get_pg_pool()
+    raw = pool.getconn()
+    try:
+        with raw.cursor() as cur:
+            cur.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema_name}"')
+        raw.commit()
+    finally:
+        pool.putconn(raw)
+
+
+def get_master_connection():
+    """Conexión al registro maestro de colegios (esquema seg_admin en Supabase o seg_admin_master.db local)."""
+    if usando_supabase():
+        return _abrir_pg_en_esquema(PG_SCHEMA)
+    conn = sqlite3.connect(BASE_DB_DIR / "seg_admin_master.db")
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON;")
+    return conn
+
+
+def init_master_db() -> None:
+    """Inicializa el esquema maestro de colegios (separado de public/SEG-Panel) y crea 5 colegios base si está vacío."""
+    if usando_supabase():
+        _asegurar_esquema_pg(PG_SCHEMA)
+    with get_master_connection() as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS colegios (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                nombre TEXT NOT NULL UNIQUE,
+                slug TEXT NOT NULL UNIQUE,
+                pin_acceso TEXT NOT NULL DEFAULT '',
+                activo INTEGER NOT NULL DEFAULT 1,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            """
+        )
+        cnt = conn.execute("SELECT COUNT(*) FROM colegios").fetchone()[0]
+        if cnt == 0:
+            for idx in range(1, 6):
+                conn.execute(
+                    "INSERT INTO colegios (nombre, slug, pin_acceso, activo) VALUES (?, ?, '', 1)",
+                    (f"Colegio {idx}", f"colegio_{idx}"),
+                )
+
+
+def listar_colegios(solo_activos: bool = True) -> List[Dict]:
+    with get_master_connection() as conn:
+        q = "SELECT * FROM colegios"
+        if solo_activos:
+            q += " WHERE activo = 1"
+        q += " ORDER BY id ASC"
+        return [dict(r) for r in conn.execute(q).fetchall()]
+
+
+def crear_colegio(nombre: str, pin_acceso: str = "") -> Dict:
+    nom = nombre.strip()
+    base_slug = _normalizar_slug(nom)
+    with get_master_connection() as conn:
+        existentes = {r["slug"] for r in conn.execute("SELECT slug FROM colegios").fetchall()}
+        slug = base_slug
+        n = 2
+        while slug in existentes:
+            slug = f"{base_slug}_{n}"
+            n += 1
+        cur = conn.execute(
+            "INSERT INTO colegios (nombre, slug, pin_acceso, activo) VALUES (?, ?, ?, 1)",
+            (nom, slug, (pin_acceso or "").strip()),
+        )
+        cid = cur.lastrowid
+        row = conn.execute("SELECT * FROM colegios WHERE id = ?", (cid,)).fetchone()
+        return dict(row) if row else {"id": cid, "nombre": nom, "slug": slug, "pin_acceso": (pin_acceso or "").strip(), "activo": 1}
+
+
+def actualizar_colegio(colegio_id: int, nombre: str, pin_acceso: str) -> None:
+    """Renombra un colegio y/o cambia su clave sin alterar su slug ni perder su base de datos."""
+    with get_master_connection() as conn:
+        conn.execute(
+            "UPDATE colegios SET nombre = ?, pin_acceso = ? WHERE id = ?",
+            (nombre.strip(), (pin_acceso or "").strip(), int(colegio_id)),
+        )
+
+
+def verificar_estado_bd() -> Dict:
+    """Ejecuta una consulta real a la base de datos activa para confirmar la conexión con Supabase o SQLite."""
+    es_supa = usando_supabase()
+    try:
+        with get_master_connection() as conn:
+            n_col = conn.execute("SELECT COUNT(*) FROM colegios WHERE activo = 1").fetchone()[0]
+            if es_supa:
+                info = conn.execute("SELECT current_database() AS db, current_schema() AS sch").fetchone()
+                return {
+                    "usando_supabase": True,
+                    "conectado": True,
+                    "motor": "Supabase (PostgreSQL)",
+                    "db_nombre": info["db"] if info else "postgres",
+                    "esquema_maestro": PG_SCHEMA,
+                    "esquema_colegio": obtener_esquema_activo(),
+                    "total_colegios": int(n_col),
+                    "error": None,
+                }
+            return {
+                "usando_supabase": False,
+                "conectado": True,
+                "motor": "SQLite local",
+                "db_nombre": f"seg_admin_{obtener_slug_activo()}.db",
+                "esquema_maestro": "seg_admin_master.db",
+                "esquema_colegio": f"seg_admin_{obtener_slug_activo()}.db",
+                "total_colegios": int(n_col),
+                "error": None,
+            }
+    except Exception as e:
+        return {
+            "usando_supabase": es_supa,
+            "conectado": False,
+            "motor": "Supabase (PostgreSQL)" if es_supa else "SQLite local",
+            "db_nombre": "",
+            "esquema_maestro": PG_SCHEMA,
+            "esquema_colegio": obtener_esquema_activo(),
+            "total_colegios": 0,
+            "error": str(e),
+        }
 
 
 DIAS_SEMANA = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes"]
@@ -237,22 +409,12 @@ JORNADA_DEFAULT = [
 
 
 def get_connection():
+    """Conexión aislada a la base de datos del colegio activo (esquema seg_admin_<slug> en Supabase)."""
     if usando_supabase():
-        pool = _get_pg_pool()
-        raw = pool.getconn()
-        try:
-            if raw.closed:
-                raise RuntimeError("closed")
-            with raw.cursor() as cur:
-                cur.execute(f"SET search_path TO {PG_SCHEMA}")
-        except Exception:
-            pool.putconn(raw, close=True)
-            raw = pool.getconn()
-            with raw.cursor() as cur:
-                cur.execute(f"SET search_path TO {PG_SCHEMA}")
-        return _PgCompatConn(pool, raw)
+        return _abrir_pg_en_esquema(obtener_esquema_activo())
 
-    conn = sqlite3.connect(DB_PATH)
+    db_file = BASE_DB_DIR / f"seg_admin_{obtener_slug_activo()}.db"
+    conn = sqlite3.connect(db_file)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
     return conn
@@ -312,14 +474,7 @@ def _migrar_columnas_faltantes(conn) -> None:
 
 def init_db() -> None:
     if usando_supabase():
-        pool = _get_pg_pool()
-        raw = pool.getconn()
-        try:
-            with raw.cursor() as cur:
-                cur.execute(f"CREATE SCHEMA IF NOT EXISTS {PG_SCHEMA}")
-            raw.commit()
-        finally:
-            pool.putconn(raw)
+        _asegurar_esquema_pg(obtener_esquema_activo())
 
     with get_connection() as conn:
         conn.executescript(

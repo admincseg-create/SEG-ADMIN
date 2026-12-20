@@ -5,6 +5,7 @@ from io import BytesIO
 import os
 from pathlib import Path
 import sys
+from typing import Dict
 
 import pandas as pd
 import streamlit as st
@@ -21,12 +22,14 @@ from src.database import (
     actualizar_asignatura,
     actualizar_celda_horario,
     actualizar_ciclo_curso,
+    actualizar_colegio,
     actualizar_electivo,
     actualizar_profesor,
     aplicar_jornada_a_matriz_profesor,
     aplicar_jornada_almuerzos_turnos,
     cargar_datos_ejemplo,
     crear_asignatura,
+    crear_colegio,
     crear_curso,
     crear_electivo,
     crear_profesor,
@@ -37,6 +40,7 @@ from src.database import (
     eliminar_electivo,
     eliminar_profesor,
     eliminar_regla,
+    establecer_colegio_activo,
     guardar_bloques_extra_docente,
     guardar_bloqueos_curso,
     guardar_carga_academica,
@@ -49,10 +53,12 @@ from src.database import (
     guardar_regla,
     importar_malla_mineduc_nivel,
     init_db,
+    init_master_db,
     intercambiar_bloques_curso,
     limpiar_horas_jornada,
     listar_asignaturas,
     listar_carga_academica,
+    listar_colegios,
     listar_cursos,
     listar_electivos,
     listar_profesores,
@@ -65,6 +71,7 @@ from src.database import (
     obtener_ciclo_curso,
     obtener_config_almuerzos,
     obtener_cursos_profesor,
+    obtener_esquema_activo,
     obtener_horario,
     obtener_horario_electivos,
     obtener_indisponibilidades,
@@ -74,6 +81,7 @@ from src.database import (
     registrar_reemplazo_electivo,
     toggle_regla,
     usando_supabase,
+    verificar_estado_bd,
 )
 from src.excel_importer import (
     analizar_excel_carga,
@@ -244,9 +252,155 @@ def aplicar_estilos_institucionales() -> None:
 
 aplicar_estilos_institucionales()
 
-init_db()
-if db_esta_vacia():
-    cargar_datos_ejemplo()
+
+def _limpiar_estado_sesion_colegio():
+    """Limpia cachés de formularios/matrices al cambiar de colegio para evitar mezclar datos en pantalla."""
+    for k in list(st.session_state.keys()):
+        if any(
+            str(k).startswith(pref)
+            for pref in ("prof_chk_", "curso_chk_", "ed_jp_", "jp_msg_", "ed_ciclos_")
+        ):
+            del st.session_state[k]
+
+
+def _render_acceso_colegio() -> Dict:
+    """Pantalla de inicio de sesión / selección de perfil por colegio con verificación en vivo de Supabase."""
+    try:
+        init_master_db()
+        estado_bd = verificar_estado_bd()
+    except Exception as e:
+        st.error(f"Error al conectar con la base de datos: {e}")
+        st.stop()
+
+    if not estado_bd["conectado"]:
+        st.error(
+            f"No se pudo conectar a {estado_bd['motor']}: {estado_bd['error']}. "
+            "Revisa `DATABASE_URL` en Settings → Secrets de Streamlit Cloud."
+        )
+        st.stop()
+
+    colegio_activo = st.session_state.get("colegio_activo")
+    if colegio_activo:
+        establecer_colegio_activo(colegio_activo["slug"])
+        init_db()
+        return colegio_activo
+
+    # Pantalla centrada de acceso por colegio
+    _, col_centro, _ = st.columns([1, 2.2, 1])
+    with col_centro:
+        st.markdown('<div class="seg-color-bar"></div>', unsafe_allow_html=True)
+        logo_b64_login = _logo_base64()
+        img_login = (
+            f'<img src="data:image/png;base64,{logo_b64_login}" style="height:64px; margin-bottom:6px;" />'
+            if logo_b64_login
+            else ""
+        )
+        st.markdown(
+            f"""
+            <div style="text-align:center; background:#FFFFFF; border:1px solid #E3EAF3;
+                        border-top:5px solid {SEG_AZUL}; border-radius:14px; padding:22px 24px 16px 24px;
+                        box-shadow:0 4px 14px rgba(7,72,145,0.08); margin-bottom:14px;">
+                {img_login}
+                <div style="font-size:1.45rem; font-weight:800; color:{SEG_AZUL};">SEG-Admin · Red de Colegios</div>
+                <div style="font-size:0.9rem; color:#4A5B70; margin-top:4px;">
+                    Selecciona tu establecimiento para trabajar en su base de datos independiente
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        if estado_bd["usando_supabase"]:
+            st.success(
+                f"🟢 **Conectado a Supabase (PostgreSQL)** · Registro maestro: `{estado_bd['esquema_maestro']}` "
+                f"(aislado de SEG-Panel) · {estado_bd['total_colegios']} colegio(s) disponibles."
+            )
+        else:
+            st.warning(
+                "🟡 **Modo local (SQLite)** — No se detectó `DATABASE_URL` en Secrets. "
+                "En Streamlit Cloud, agrega `DATABASE_URL` en *Settings → Secrets* para guardar en Supabase."
+            )
+
+        colegios = listar_colegios(solo_activos=True)
+        mapa_col = {c["nombre"]: c for c in colegios}
+        nombres_col = list(mapa_col.keys())
+
+        with st.form("form_login_colegio"):
+            col_sel_nom = st.selectbox("🏫 Establecimiento", options=nombres_col)
+            col_sel = mapa_col[col_sel_nom]
+            requiere_pin = bool((col_sel.get("pin_acceso") or "").strip())
+            pin_ingresado = st.text_input(
+                "🔑 Clave / PIN del colegio" + ("" if requiere_pin else " (opcional — este colegio no tiene clave)"),
+                type="password",
+                placeholder="Ingresa la clave si tu colegio tiene una configurada",
+            )
+            btn_entrar = st.form_submit_button(
+                f"Ingresar a {col_sel_nom}", type="primary", use_container_width=True
+            )
+            if btn_entrar:
+                pin_real = (col_sel.get("pin_acceso") or "").strip()
+                if pin_real and pin_ingresado.strip() != pin_real:
+                    st.error("Clave incorrecta para este establecimiento.")
+                else:
+                    _limpiar_estado_sesion_colegio()
+                    st.session_state["colegio_activo"] = col_sel
+                    establecer_colegio_activo(col_sel["slug"])
+                    init_db()
+                    st.rerun()
+
+        with st.expander("⚙️ Administrar colegios (renombrar, crear o configurar clave)", expanded=False):
+            st.caption(
+                "Cada colegio tiene su propio esquema aislado en Supabase (`seg_admin_<colegio>`). "
+                "Renombrar un colegio o cambiar su clave **no borra ni mueve sus datos**."
+            )
+            tab_ren, tab_new = st.tabs(["✏️ Renombrar / Clave", "➕ Nuevo colegio"])
+            with tab_ren:
+                with st.form("form_editar_colegio"):
+                    c_edit_nom = st.selectbox("Colegio a editar", options=nombres_col, key="sel_edit_col")
+                    c_obj = mapa_col[c_edit_nom]
+                    nuevo_nom = st.text_input("Nombre oficial del colegio", value=c_obj["nombre"])
+                    nuevo_pin = st.text_input(
+                        "Clave / PIN de acceso (déjalo vacío para acceso sin clave)",
+                        value=c_obj.get("pin_acceso") or "",
+                        type="password",
+                    )
+                    st.caption(f"Esquema de base de datos: `seg_admin_{c_obj['slug']}`")
+                    if st.form_submit_button("💾 Guardar cambios del colegio", use_container_width=True):
+                        if not nuevo_nom.strip():
+                            st.error("El nombre no puede estar vacío.")
+                        else:
+                            try:
+                                actualizar_colegio(c_obj["id"], nuevo_nom.strip(), nuevo_pin.strip())
+                                st.success(f"Colegio actualizado: **{nuevo_nom.strip()}**.")
+                                st.rerun()
+                            except Exception as ex:
+                                st.error(f"No se pudo actualizar: {ex}")
+            with tab_new:
+                with st.form("form_nuevo_colegio"):
+                    nom_nuevo_c = st.text_input("Nombre del nuevo colegio", placeholder="Ej. Colegio San Alberto")
+                    pin_nuevo_c = st.text_input(
+                        "Clave / PIN inicial (opcional)",
+                        type="password",
+                        placeholder="Ej. 2027",
+                    )
+                    if st.form_submit_button("➕ Crear colegio con base independiente", use_container_width=True):
+                        if not nom_nuevo_c.strip():
+                            st.error("Escribe un nombre para el colegio.")
+                        else:
+                            try:
+                                creado = crear_colegio(nom_nuevo_c.strip(), pin_nuevo_c.strip())
+                                st.success(
+                                    f"Colegio **{creado['nombre']}** creado (esquema `seg_admin_{creado['slug']}`)."
+                                )
+                                st.rerun()
+                            except Exception as ex:
+                                st.error(f"No se pudo crear: {ex}")
+
+    st.stop()
+
+
+COLEGIO_ACTIVO = _render_acceso_colegio()
+ESTADO_BD_ACTUAL = verificar_estado_bd()
 
 
 def obtener_api_key_gemini() -> str:
@@ -786,12 +940,31 @@ with st.sidebar:
         col_l, col_c, col_r = st.columns([1, 3, 1])
         col_c.image(str(LOGO_PATH), use_container_width=True)
     st.markdown(
-        f"<div style='text-align:center; margin-top:-4px; margin-bottom:12px;'>"
+        f"<div style='text-align:center; margin-top:-4px; margin-bottom:10px;'>"
         f"<div style='font-size:1.05rem; font-weight:800; color:{SEG_AZUL};'>SEG-Admin</div>"
         f"<div style='font-size:0.8rem; color:#55657A;'>Red de Colegios · Horarios y Reemplazos</div>"
         f"</div>",
         unsafe_allow_html=True,
     )
+
+    badge_bd = (
+        f"<span style='color:#15803D; font-weight:700;'>🟢 Supabase</span> · <code>{ESTADO_BD_ACTUAL['esquema_colegio']}</code>"
+        if ESTADO_BD_ACTUAL.get("usando_supabase") and ESTADO_BD_ACTUAL.get("conectado")
+        else f"<span style='color:#B45309; font-weight:700;'>🟡 SQLite local</span> · <code>{ESTADO_BD_ACTUAL['esquema_colegio']}</code>"
+    )
+    st.markdown(
+        f"<div style='background:#FFFFFF; border:1px solid #DCE5F0; border-left:4px solid {SEG_AZUL}; "
+        f"border-radius:8px; padding:8px 10px; margin-bottom:8px;'>"
+        f"<div style='font-size:0.72rem; color:#55657A; text-transform:uppercase; font-weight:700;'>Colegio activo</div>"
+        f"<div style='font-size:0.98rem; font-weight:800; color:{SEG_AZUL}; margin-bottom:3px;'>🏫 {COLEGIO_ACTIVO['nombre']}</div>"
+        f"<div style='font-size:0.74rem; color:#334155;'>{badge_bd}</div>"
+        f"</div>",
+        unsafe_allow_html=True,
+    )
+    if st.button("🔄 Cambiar colegio", use_container_width=True):
+        _limpiar_estado_sesion_colegio()
+        st.session_state.pop("colegio_activo", None)
+        st.rerun()
 
     k1, k2 = st.columns(2)
     k1.markdown(
@@ -834,9 +1007,14 @@ with st.sidebar:
             st.info("Sin API Key (puedes usar el constructor manual).")
 
     st.divider()
-    if st.button("🔄 Restablecer datos de ejemplo MINEDUC", use_container_width=True):
+    if st.button(
+        "🔄 Cargar datos de ejemplo MINEDUC",
+        use_container_width=True,
+        help="Reemplaza los datos SOLO del colegio activo por un colegio de ejemplo.",
+    ):
         cargar_datos_ejemplo()
-        st.toast("Datos de ejemplo MINEDUC restablecidos.")
+        _limpiar_estado_sesion_colegio()
+        st.toast(f"Datos de ejemplo cargados en {COLEGIO_ACTIVO['nombre']}.")
         st.rerun()
 
 # --- Encabezado institucional principal ---
@@ -848,8 +1026,8 @@ st.markdown(
     <div class="seg-header">
         {img_tag}
         <div>
-            <div class="seg-header-title">Fundación SEG · Plataforma de Horarios y Reemplazos</div>
-            <div class="seg-header-sub">Administración de cursos, asignaturas y docentes · Optimización OR-Tools · Reemplazos en tiempo real</div>
+            <div class="seg-header-title">Fundación SEG · {COLEGIO_ACTIVO['nombre']}</div>
+            <div class="seg-header-sub">Horarios, operación diaria y reemplazos en tiempo real · Base aislada ({ESTADO_BD_ACTUAL['esquema_colegio']})</div>
             <div>
                 <span class="seg-pill" style="background:{SEG_AZUL};">Cursos y Matrices</span>
                 <span class="seg-pill" style="background:{SEG_VERDE};">Malla MINEDUC</span>
