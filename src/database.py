@@ -1,11 +1,204 @@
 import json
+import os
+import re
 import sqlite3
+import threading
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from src.mineduc import MALLAS_MINEDUC
 
 DB_PATH = Path(__file__).resolve().parent.parent / "seg_admin.db"
+PG_SCHEMA = "seg_admin"
+
+_PG_POOL = None
+_PG_POOL_LOCK = threading.Lock()
+
+
+def _obtener_database_url() -> str:
+    """Obtiene DATABASE_URL desde entorno, st.secrets o .streamlit/secrets.toml local."""
+    url = (os.environ.get("DATABASE_URL") or "").strip()
+    if url:
+        return url
+    try:
+        import streamlit as st
+
+        if "DATABASE_URL" in st.secrets:
+            val = str(st.secrets["DATABASE_URL"]).strip()
+            if val:
+                return val
+    except Exception:
+        pass
+    secrets_path = Path(__file__).resolve().parent.parent / ".streamlit" / "secrets.toml"
+    if secrets_path.exists():
+        try:
+            import tomllib
+
+            data = tomllib.loads(secrets_path.read_text(encoding="utf-8"))
+            val = str(data.get("DATABASE_URL") or "").strip()
+            if val:
+                return val
+        except Exception:
+            pass
+    return ""
+
+
+def usando_supabase() -> bool:
+    return bool(_obtener_database_url())
+
+
+class _PgRow(dict):
+    """Fila compatible con dict (row['col']) y tupla (row[0]) igual que sqlite3.Row."""
+
+    def __init__(self, cols, values):
+        super().__init__(zip(cols, values))
+        self._values = tuple(values)
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return self._values[key]
+        return super().__getitem__(key)
+
+
+def _traducir_sql_sqlite_a_pg(sql: str) -> Tuple[str, bool]:
+    """Convierte placeholders y cláusulas SQLite comunes a sintaxis PostgreSQL."""
+    q = sql.strip()
+    q_up = q.upper()
+
+    if q_up.startswith("INSERT OR REPLACE INTO CONFIGURACION"):
+        q = (
+            "INSERT INTO configuracion (clave, valor) VALUES (%s, %s) "
+            "ON CONFLICT (clave) DO UPDATE SET valor = EXCLUDED.valor"
+        )
+        return q, False
+    if q_up.startswith("INSERT OR REPLACE INTO ELECTIVO_DOCENTES"):
+        q = (
+            "INSERT INTO electivo_docentes (electivo_id, profesor_id, etiqueta_seccion) "
+            "VALUES (%s, %s, %s) "
+            "ON CONFLICT (electivo_id, profesor_id) DO UPDATE SET etiqueta_seccion = EXCLUDED.etiqueta_seccion"
+        )
+        return q, False
+
+    if q_up.startswith("INSERT OR IGNORE INTO "):
+        q = "INSERT INTO " + q[len("INSERT OR IGNORE INTO "):]
+        q = q.rstrip(";") + " ON CONFLICT DO NOTHING"
+
+    partes = []
+    en_comilla = False
+    for ch in q:
+        if ch == "'":
+            en_comilla = not en_comilla
+            partes.append(ch)
+        elif ch == "?" and not en_comilla:
+            partes.append("%s")
+        else:
+            partes.append(ch)
+    q = "".join(partes)
+
+    quiere_id = (
+        q_up.startswith("INSERT INTO PROFESORES ")
+        or q_up.startswith("INSERT INTO ELECTIVOS ")
+    ) and "RETURNING " not in q_up and "ON CONFLICT" not in q.upper()
+    if quiere_id:
+        q = q.rstrip(";") + " RETURNING id"
+    return q, quiere_id
+
+
+class _PgCompatCursor:
+    def __init__(self, pg_cursor, quiere_id: bool = False):
+        self._cur = pg_cursor
+        self.rowcount = pg_cursor.rowcount
+        self.lastrowid = None
+        self._cols = [d.name for d in pg_cursor.description] if pg_cursor.description else []
+        if quiere_id and pg_cursor.description:
+            row = pg_cursor.fetchone()
+            if row:
+                self.lastrowid = int(row[0])
+
+    def _wrap(self, raw_row):
+        if raw_row is None:
+            return None
+        return _PgRow(self._cols, raw_row)
+
+    def fetchone(self):
+        if not self._cur.description:
+            return None
+        return self._wrap(self._cur.fetchone())
+
+    def fetchall(self):
+        if not self._cur.description:
+            return []
+        return [self._wrap(r) for r in self._cur.fetchall()]
+
+    def __iter__(self):
+        for r in self.fetchall():
+            yield r
+
+
+class _PgCompatConn:
+    def __init__(self, pool, raw_conn):
+        self._pool = pool
+        self._conn = raw_conn
+
+    def execute(self, sql: str, params=()):
+        pg_sql, quiere_id = _traducir_sql_sqlite_a_pg(sql)
+        cur = self._conn.cursor()
+        cur.execute(pg_sql, tuple(params) if params else None)
+        return _PgCompatCursor(cur, quiere_id=quiere_id)
+
+    def executescript(self, script: str):
+        pg_script = re.sub(
+            r"INTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT",
+            "SERIAL PRIMARY KEY",
+            script,
+            flags=re.IGNORECASE,
+        )
+        cur = self._conn.cursor()
+        for stmt in pg_script.split(";"):
+            s = stmt.strip()
+            if s:
+                cur.execute(s)
+        cur.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        broken = False
+        try:
+            if exc_type is None:
+                self._conn.commit()
+            else:
+                self._conn.rollback()
+        except Exception:
+            broken = True
+        finally:
+            try:
+                self._pool.putconn(self._conn, close=broken)
+            except Exception:
+                pass
+        return False
+
+
+def _get_pg_pool():
+    global _PG_POOL
+    if _PG_POOL is not None:
+        return _PG_POOL
+    with _PG_POOL_LOCK:
+        if _PG_POOL is not None:
+            return _PG_POOL
+        import psycopg2.pool
+
+        url = _obtener_database_url()
+        _PG_POOL = psycopg2.pool.ThreadedConnectionPool(
+            minconn=1,
+            maxconn=10,
+            dsn=url,
+            sslmode="require",
+            connect_timeout=10,
+        )
+        return _PG_POOL
+
 
 DIAS_SEMANA = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes"]
 
@@ -43,15 +236,46 @@ JORNADA_DEFAULT = [
 ]
 
 
-def get_connection() -> sqlite3.Connection:
+def get_connection():
+    if usando_supabase():
+        pool = _get_pg_pool()
+        raw = pool.getconn()
+        try:
+            if raw.closed:
+                raise RuntimeError("closed")
+            with raw.cursor() as cur:
+                cur.execute(f"SET search_path TO {PG_SCHEMA}")
+        except Exception:
+            pool.putconn(raw, close=True)
+            raw = pool.getconn()
+            with raw.cursor() as cur:
+                cur.execute(f"SET search_path TO {PG_SCHEMA}")
+        return _PgCompatConn(pool, raw)
+
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
     return conn
 
 
-def _migrar_columnas_faltantes(conn: sqlite3.Connection) -> None:
-    """Agrega columnas nuevas sin romper bases SQLite creadas en versiones anteriores."""
+def _migrar_columnas_faltantes(conn) -> None:
+    """Agrega columnas nuevas sin romper bases creadas en versiones anteriores."""
+    if usando_supabase():
+        alter_stmts = [
+            "ALTER TABLE profesores ADD COLUMN IF NOT EXISTS horas_contrato INTEGER NOT NULL DEFAULT 44",
+            "ALTER TABLE profesores ADD COLUMN IF NOT EXISTS horas_en_sala INTEGER NOT NULL DEFAULT 30",
+            "ALTER TABLE profesores ADD COLUMN IF NOT EXISTS horas_no_lectivas INTEGER NOT NULL DEFAULT 14",
+            "ALTER TABLE cursos ADD COLUMN IF NOT EXISTS nivel_mineduc TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE cursos ADD COLUMN IF NOT EXISTS ciclo TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE asignaturas ADD COLUMN IF NOT EXISTS preferencia_franja TEXT NOT NULL DEFAULT 'sin_preferencia'",
+            "ALTER TABLE asignaturas ADD COLUMN IF NOT EXISTS intensidad_franja INTEGER NOT NULL DEFAULT 2",
+            "ALTER TABLE jornada_profesor ADD COLUMN IF NOT EXISTS bloque_llegada INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE jornada_profesor ADD COLUMN IF NOT EXISTS bloque_salida INTEGER NOT NULL DEFAULT 8",
+        ]
+        for stmt in alter_stmts:
+            conn.execute(stmt)
+        return
+
     cols_prof = {r["name"] for r in conn.execute("PRAGMA table_info(profesores)")}
     if "horas_contrato" not in cols_prof:
         conn.execute("ALTER TABLE profesores ADD COLUMN horas_contrato INTEGER NOT NULL DEFAULT 44")
@@ -87,6 +311,16 @@ def _migrar_columnas_faltantes(conn: sqlite3.Connection) -> None:
 
 
 def init_db() -> None:
+    if usando_supabase():
+        pool = _get_pg_pool()
+        raw = pool.getconn()
+        try:
+            with raw.cursor() as cur:
+                cur.execute(f"CREATE SCHEMA IF NOT EXISTS {PG_SCHEMA}")
+            raw.commit()
+        finally:
+            pool.putconn(raw)
+
     with get_connection() as conn:
         conn.executescript(
             """

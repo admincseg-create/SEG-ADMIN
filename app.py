@@ -73,6 +73,7 @@ from src.database import (
     registrar_reemplazo,
     registrar_reemplazo_electivo,
     toggle_regla,
+    usando_supabase,
 )
 from src.excel_importer import (
     analizar_excel_carga,
@@ -260,6 +261,13 @@ def obtener_api_key_gemini() -> str:
     return st.session_state.get("gemini_api_key_input", "").strip()
 
 
+def _limpiar_cache_matriz(prefix_key: str, entity_id: int = None):
+    """Limpia el estado en caché de los checkboxes de una matriz para reflejar cambios guardados en BD."""
+    pref = f"{prefix_key}_chk_{entity_id}_" if entity_id is not None else f"{prefix_key}_chk_"
+    for k in [k for k in list(st.session_state.keys()) if str(k).startswith(pref)]:
+        del st.session_state[k]
+
+
 def render_matriz_disponibilidad(
     prefix_key: str,
     entity_id: int,
@@ -296,20 +304,24 @@ def render_matriz_disponibilidad(
     b_all, b_v_tarde, b_solo_m_btn, b_none = st.columns(4)
     if b_all.button("✅ Habilitar todos", key=f"{prefix_key}_all_{entity_id}", use_container_width=True):
         on_save_callback(entity_id, [])
+        _limpiar_cache_matriz(prefix_key, entity_id)
         st.rerun()
     if b_v_tarde.button("🚫 Bloquear viernes tarde", key=f"{prefix_key}_vt_{entity_id}", use_container_width=True):
         nuevos = set(bloqueados_actuales)
         for b in bloques_tarde:
             nuevos.add((4, b))
         on_save_callback(entity_id, sorted(nuevos))
+        _limpiar_cache_matriz(prefix_key, entity_id)
         st.rerun()
     if b_solo_m_btn.button("🌅 Solo mañana", key=f"{prefix_key}_sm_{entity_id}", use_container_width=True):
         nuevos = [(d, b) for d in range(len(DIAS_SEMANA)) for b in bloques_tarde]
         on_save_callback(entity_id, nuevos)
+        _limpiar_cache_matriz(prefix_key, entity_id)
         st.rerun()
     if b_none.button("🧹 Bloquear todos", key=f"{prefix_key}_none_{entity_id}", use_container_width=True):
         nuevos = [(d, b) for d in range(len(DIAS_SEMANA)) for b in bloques_todos]
         on_save_callback(entity_id, nuevos)
+        _limpiar_cache_matriz(prefix_key, entity_id)
         st.rerun()
 
     # Formulario: marcar/desmarcar casillas NO recarga la página hasta presionar Guardar
@@ -441,9 +453,11 @@ def render_matriz_disponibilidad(
                     destinos = [c["id"] for c in cursos_para_aplicar]
                 for cid_dest in destinos:
                     on_save_callback(cid_dest, nuevos_bloqueados)
+                    _limpiar_cache_matriz(prefix_key, cid_dest)
                 st.success(f"Matriz guardada en {len(destinos)} curso(s) a la vez.")
             else:
                 on_save_callback(entity_id, nuevos_bloqueados)
+                _limpiar_cache_matriz(prefix_key, entity_id)
                 st.success("Matriz guardada.")
             st.rerun()
 
@@ -1084,6 +1098,7 @@ with tab_admin:
                         aplicar_a_matriz=hd_aplicar_mat,
                         crear_faltantes=hd_crear_falt,
                     )
+                    _limpiar_cache_matriz("prof")
                     st.success(
                         f"¡Horarios importados! {res_hd['actualizados']} docente(s) actualizados "
                         f"({res_hd['creados']} nuevos creados, {res_hd['omitidos']} omitidos)."
@@ -1763,37 +1778,56 @@ with tab_admin:
                         ),
                     },
                 )
-                jb1, jb2 = st.columns(2)
-                if jb1.button("💾 Solo guardar llegada/salida", key=f"sav_jp_{pid}", use_container_width=True):
-                    filas_save = [
+                estado_guardado_jp = [
+                    (
+                        int(f["dia_idx"]),
+                        bool(f["Asiste"]),
+                        _parse_bloque_doc(f["Llega (Bloque)"]),
+                        max(_parse_bloque_doc(f["Llega (Bloque)"]), _parse_bloque_doc(f["Se va (Bloque)"])),
+                    )
+                    for f in filas_j_p
+                ]
+                filas_save = []
+                estado_actual_jp = []
+                for _, r in edited_jp.iterrows():
+                    d_i = int(r["dia_idx"])
+                    asist = bool(r["Asiste"])
+                    b_l = _parse_bloque_doc(r["Llega (Bloque)"])
+                    b_s = max(b_l, _parse_bloque_doc(r["Se va (Bloque)"]))
+                    filas_save.append(
                         {
-                            "dia": int(r["dia_idx"]),
-                            "asiste": bool(r["Asiste"]),
-                            "bloque_llegada": _parse_bloque_doc(r["Llega (Bloque)"]),
-                            "bloque_salida": _parse_bloque_doc(r["Se va (Bloque)"]),
+                            "dia": d_i,
+                            "asiste": asist,
+                            "bloque_llegada": b_l,
+                            "bloque_salida": b_s,
                         }
-                        for _, r in edited_jp.iterrows()
-                    ]
-                    guardar_jornada_profesor(pid, filas_save)
-                    st.success("Jornada de llegada y salida guardada.")
-                    st.rerun()
-                if jb2.button(
-                    "⚡ Guardar y bloquear bloques fuera de jornada",
-                    key=f"apl_jp_{pid}",
-                    type="primary",
-                    use_container_width=True,
-                ):
-                    filas_save = [
-                        {
-                            "dia": int(r["dia_idx"]),
-                            "asiste": bool(r["Asiste"]),
-                            "bloque_llegada": _parse_bloque_doc(r["Llega (Bloque)"]),
-                            "bloque_salida": _parse_bloque_doc(r["Se va (Bloque)"]),
-                        }
-                        for _, r in edited_jp.iterrows()
-                    ]
+                    )
+                    estado_actual_jp.append((d_i, asist, b_l, b_s))
+
+                if estado_actual_jp != estado_guardado_jp:
                     n_bloq = aplicar_jornada_a_matriz_profesor(pid, filas_save, info_jornada)
-                    st.success(f"Jornada guardada y matriz actualizada ({n_bloq} bloques bloqueados fuera de jornada).")
+                    _limpiar_cache_matriz("prof", pid)
+                    st.session_state.pop(f"ed_jp_{pid}", None)
+                    st.session_state[f"jp_msg_{pid}"] = (
+                        f"Llegada/salida guardada y matriz actualizada automáticamente ({n_bloq} bloque(s) bloqueados fuera de jornada)."
+                    )
+                    st.rerun()
+
+                msg_jp = st.session_state.pop(f"jp_msg_{pid}", None)
+                if msg_jp:
+                    st.success(msg_jp)
+
+                if st.button(
+                    "🔄 Re-aplicar llegada/salida a la matriz",
+                    key=f"apl_jp_{pid}",
+                    use_container_width=True,
+                    help="Cualquier cambio en la tabla ya actualiza la matriz automáticamente. Usa este botón si editaste casillas manualmente y quieres volver a sincronizarlas con la llegada y salida.",
+                ):
+                    n_bloq = aplicar_jornada_a_matriz_profesor(pid, filas_save, info_jornada)
+                    _limpiar_cache_matriz("prof", pid)
+                    st.session_state[f"jp_msg_{pid}"] = (
+                        f"Matriz sincronizada con llegada y salida ({n_bloq} bloque(s) bloqueados fuera de jornada)."
+                    )
                     st.rerun()
 
                 st.divider()
