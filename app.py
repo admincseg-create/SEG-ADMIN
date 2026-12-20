@@ -20,6 +20,7 @@ from src.database import (
     FRANJA_LABELS,
     INTENSIDAD_LABELS,
     actualizar_asignatura,
+    actualizar_asignaturas_masivo,
     actualizar_celda_horario,
     actualizar_ciclo_curso,
     actualizar_colegio,
@@ -266,8 +267,13 @@ def _limpiar_estado_sesion_colegio():
 def _render_acceso_colegio() -> Dict:
     """Pantalla de inicio de sesión / selección de perfil por colegio con verificación en vivo de Supabase."""
     try:
-        init_master_db()
-        estado_bd = verificar_estado_bd()
+        if not st.session_state.get("_master_db_init_ok"):
+            init_master_db()
+            st.session_state["_master_db_init_ok"] = True
+        estado_bd = st.session_state.get("_estado_bd_cache")
+        if not estado_bd or not estado_bd.get("conectado"):
+            estado_bd = verificar_estado_bd()
+            st.session_state["_estado_bd_cache"] = estado_bd
     except Exception as e:
         st.error(f"Error al conectar con la base de datos: {e}")
         st.stop()
@@ -281,8 +287,13 @@ def _render_acceso_colegio() -> Dict:
 
     colegio_activo = st.session_state.get("colegio_activo")
     if colegio_activo:
-        establecer_colegio_activo(colegio_activo["slug"])
-        init_db()
+        slug_act = colegio_activo["slug"]
+        establecer_colegio_activo(slug_act)
+        inited_slugs = st.session_state.setdefault("_db_inited_slugs", set())
+        if slug_act not in inited_slugs:
+            init_db()
+            inited_slugs.add(slug_act)
+        estado_bd["esquema_colegio"] = obtener_esquema_activo() if estado_bd.get("usando_supabase") else f"seg_admin_{slug_act}.db"
         return colegio_activo
 
     # Pantalla centrada de acceso por colegio
@@ -346,6 +357,7 @@ def _render_acceso_colegio() -> Dict:
                     st.session_state["colegio_activo"] = col_sel
                     establecer_colegio_activo(col_sel["slug"])
                     init_db()
+                    st.session_state.setdefault("_db_inited_slugs", set()).add(col_sel["slug"])
                     st.rerun()
 
         with st.expander("⚙️ Administrar colegios (renombrar, crear o configurar clave)", expanded=False):
@@ -371,6 +383,7 @@ def _render_acceso_colegio() -> Dict:
                         else:
                             try:
                                 actualizar_colegio(c_obj["id"], nuevo_nom.strip(), nuevo_pin.strip())
+                                st.session_state.pop("_estado_bd_cache", None)
                                 st.success(f"Colegio actualizado: **{nuevo_nom.strip()}**.")
                                 st.rerun()
                             except Exception as ex:
@@ -389,6 +402,7 @@ def _render_acceso_colegio() -> Dict:
                         else:
                             try:
                                 creado = crear_colegio(nom_nuevo_c.strip(), pin_nuevo_c.strip())
+                                st.session_state.pop("_estado_bd_cache", None)
                                 st.success(
                                     f"Colegio **{creado['nombre']}** creado (esquema `seg_admin_{creado['slug']}`)."
                                 )
@@ -400,7 +414,7 @@ def _render_acceso_colegio() -> Dict:
 
 
 COLEGIO_ACTIVO = _render_acceso_colegio()
-ESTADO_BD_ACTUAL = verificar_estado_bd()
+ESTADO_BD_ACTUAL = st.session_state.get("_estado_bd_cache") or verificar_estado_bd()
 
 
 def obtener_api_key_gemini() -> str:
@@ -1702,68 +1716,112 @@ with tab_admin:
         with col_der:
             st.subheader("Prioridades por asignatura (Temprano / Tarde y nivel de exigencia)")
             st.caption(
-                "Ajusta rápidamente si cada ramo conviene en la mañana, en la tarde o sin preferencia, "
-                "y qué tan estricta debe ser esa prioridad (Suave, Media y Alta son flexibles; solo 'Estricta' es obligatoria)."
+                "Edita todas las asignaturas directo en la tabla (sin recargas por cada clic) y guarda todos los cambios de una sola vez. "
+                "Suave, Media y Alta son flexibles; solo 'Estricta' es obligatoria."
             )
 
             if not asignaturas:
                 st.info("No hay asignaturas registradas todavía.")
             else:
+                franja_keys = ["temprano", "sin_preferencia", "tarde"]
+                franja_label_to_key = {FRANJA_LABELS[k]: k for k in franja_keys}
+                intens_key_to_label = {1: "Suave", 2: "Media", 3: "Alta", 4: "Estricta"}
+                intens_label_to_key = {v: k for k, v in intens_key_to_label.items()}
+
+                orig_by_id = {}
+                filas_asig = []
                 for a in asignaturas:
-                    aid = a["id"]
+                    aid = int(a["id"])
                     franja_act = a.get("preferencia_franja") or (
                         "temprano" if a.get("prioridad_manana") else "sin_preferencia"
                     )
+                    if franja_act not in franja_keys:
+                        franja_act = "sin_preferencia"
                     intens_act = int(a.get("intensidad_franja", 2))
+                    if intens_act not in intens_key_to_label:
+                        intens_act = 2
                     doble_act = bool(a.get("prefiere_bloque_doble", 0))
+                    orig_by_id[aid] = (franja_act, intens_act, doble_act)
+                    filas_asig.append(
+                        {
+                            "aid": aid,
+                            "Asignatura": a["nombre"],
+                            "Franja horaria": FRANJA_LABELS[franja_act],
+                            "Exigencia": intens_key_to_label[intens_act],
+                            "Bloques dobles (90 min)": doble_act,
+                        }
+                    )
 
-                    with st.container(border=True):
-                        c_nom, c_franja, c_int, c_dob, c_act = st.columns([2.1, 2.0, 2.0, 1.1, 1.2])
-                        c_nom.markdown(f"**{a['nombre']}**")
-
-                        # Botones rápidos Temprano / Neutral / Tarde
-                        nueva_franja = c_franja.selectbox(
-                            "Franja",
-                            options=["temprano", "sin_preferencia", "tarde"],
-                            index=["temprano", "sin_preferencia", "tarde"].index(franja_act),
-                            format_func=lambda k: FRANJA_LABELS[k],
-                            key=f"franja_{aid}",
-                            label_visibility="collapsed",
-                        )
-                        nueva_int = c_int.select_slider(
-                            "Exigencia",
-                            options=[1, 2, 3, 4],
-                            value=intens_act,
-                            format_func=lambda k: {1: "Suave", 2: "Media", 3: "Alta", 4: "Estricta"}[k],
-                            key=f"int_{aid}",
-                            label_visibility="collapsed",
-                            disabled=(nueva_franja == "sin_preferencia"),
-                        )
-                        nuevo_doble = c_dob.checkbox(
-                            "Doble",
-                            value=doble_act,
-                            key=f"dob_{aid}",
-                            help="Prefiere bloques dobles de 90 min",
-                        )
-
-                        b_save, b_del = c_act.columns(2)
-                        cambio = (
-                            nueva_franja != franja_act
-                            or int(nueva_int) != intens_act
-                            or nuevo_doble != doble_act
-                        )
-                        if b_save.button(
-                            "💾",
-                            key=f"sav_a_{aid}",
-                            type="primary" if cambio else "secondary",
-                            help="Guardar prioridad",
-                        ):
-                            actualizar_asignatura(aid, nueva_franja, int(nueva_int), nuevo_doble)
-                            st.toast(f"Actualizado: {a['nombre']}")
+                with st.form("form_prioridades_asig"):
+                    df_asig = pd.DataFrame(filas_asig)
+                    altura_tbl = min(680, max(240, 38 + len(filas_asig) * 35))
+                    df_edit = st.data_editor(
+                        df_asig,
+                        column_config={
+                            "aid": None,
+                            "Asignatura": st.column_config.TextColumn(
+                                "Asignatura", disabled=True, width="medium"
+                            ),
+                            "Franja horaria": st.column_config.SelectboxColumn(
+                                "Franja horaria",
+                                options=[FRANJA_LABELS[k] for k in franja_keys],
+                                required=True,
+                                width="medium",
+                            ),
+                            "Exigencia": st.column_config.SelectboxColumn(
+                                "Exigencia",
+                                options=["Suave", "Media", "Alta", "Estricta"],
+                                required=True,
+                                width="small",
+                            ),
+                            "Bloques dobles (90 min)": st.column_config.CheckboxColumn(
+                                "Bloques dobles (90 min)",
+                                help="Prefiere bloques dobles de 90 min",
+                                width="small",
+                            ),
+                        },
+                        hide_index=True,
+                        use_container_width=True,
+                        height=altura_tbl,
+                        key="editor_prioridades_asig",
+                    )
+                    if st.form_submit_button(
+                        "💾 Guardar todas las prioridades",
+                        type="primary",
+                        use_container_width=True,
+                    ):
+                        cambios = []
+                        for _, row in df_edit.iterrows():
+                            aid = int(row["aid"])
+                            nueva_franja = franja_label_to_key.get(
+                                row["Franja horaria"], "sin_preferencia"
+                            )
+                            nueva_int = int(intens_label_to_key.get(row["Exigencia"], 2))
+                            nuevo_doble = bool(row["Bloques dobles (90 min)"])
+                            if orig_by_id.get(aid) != (nueva_franja, nueva_int, nuevo_doble):
+                                cambios.append((aid, nueva_franja, nueva_int, nuevo_doble))
+                        if cambios:
+                            actualizar_asignaturas_masivo(cambios)
+                            st.success(
+                                f"Se guardaron los cambios en {len(cambios)} asignatura(s)."
+                            )
                             st.rerun()
-                        if b_del.button("🗑️", key=f"del_a_{aid}", help="Eliminar asignatura"):
-                            eliminar_asignatura(aid)
-                            st.rerun()
+                        else:
+                            st.info("No hubo cambios pendientes por guardar.")
+
+                with st.expander("🗑️ Eliminar una asignatura", expanded=False):
+                    asig_del_map = {a["nombre"]: int(a["id"]) for a in asignaturas}
+                    c_sel_d, c_btn_d = st.columns([3, 1])
+                    nom_del = c_sel_d.selectbox(
+                        "Asignatura a eliminar:",
+                        list(asig_del_map.keys()),
+                        key="sel_del_asig",
+                        label_visibility="collapsed",
+                    )
+                    if c_btn_d.button("🗑️ Eliminar", key="btn_del_asig", use_container_width=True):
+                        eliminar_asignatura(asig_del_map[nom_del])
+                        st.toast(f"Eliminada: {nom_del}")
+                        st.rerun()
 
     # --------------------------------------------------------------------------
     # 1C. DOCENTES: base de datos (lectivas/no lectivas) + matriz de disponibilidad

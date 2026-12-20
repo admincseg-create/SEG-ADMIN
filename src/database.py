@@ -268,8 +268,17 @@ def get_master_connection():
     return conn
 
 
+COLEGIOS_SEG_DEFAULT = [
+    ("Chilean Eagles College Las Vizcachas", "colegio_1"),
+    ("Chilean Eagles College La Pintana", "colegio_2"),
+    ("Chilean Eagles College La Cisterna", "colegio_3"),
+    ("Colegio Politécnico Alemán Albert Einstein", "colegio_4"),
+    ("Escuela Básica Campos de Maipú", "colegio_5"),
+]
+
+
 def init_master_db() -> None:
-    """Inicializa el esquema maestro de colegios (separado de public/SEG-Panel) y crea 5 colegios base si está vacío."""
+    """Inicializa el esquema maestro de colegios (separado de public/SEG-Panel) y carga los 5 colegios de Fundación SEG."""
     if usando_supabase():
         _asegurar_esquema_pg(PG_SCHEMA)
     with get_master_connection() as conn:
@@ -287,11 +296,22 @@ def init_master_db() -> None:
         )
         cnt = conn.execute("SELECT COUNT(*) FROM colegios").fetchone()[0]
         if cnt == 0:
-            for idx in range(1, 6):
+            for nombre_seg, slug_seg in COLEGIOS_SEG_DEFAULT:
                 conn.execute(
                     "INSERT INTO colegios (nombre, slug, pin_acceso, activo) VALUES (?, ?, '', 1)",
-                    (f"Colegio {idx}", f"colegio_{idx}"),
+                    (nombre_seg, slug_seg),
                 )
+        else:
+            # Actualiza nombres genéricos ("Colegio 1".."Colegio 5") a los nombres oficiales sin tocar sus slugs/datos
+            for idx, (nombre_seg, slug_seg) in enumerate(COLEGIOS_SEG_DEFAULT, start=1):
+                existe_nom = conn.execute(
+                    "SELECT id FROM colegios WHERE nombre = ?", (nombre_seg,)
+                ).fetchone()
+                if not existe_nom:
+                    conn.execute(
+                        "UPDATE colegios SET nombre = ? WHERE slug = ? AND nombre = ?",
+                        (nombre_seg, slug_seg, f"Colegio {idx}"),
+                    )
 
 
 def listar_colegios(solo_activos: bool = True) -> List[Dict]:
@@ -1253,6 +1273,30 @@ def actualizar_asignatura(
                 asignatura_id,
             ),
         )
+
+
+def actualizar_asignaturas_masivo(actualizaciones: List[Tuple[int, str, int, bool]]) -> int:
+    """Actualiza múltiples asignaturas en una sola transacción (mucho más rápido en Supabase)."""
+    if not actualizaciones:
+        return 0
+    with get_connection() as conn:
+        for asignatura_id, preferencia_franja, intensidad_franja, prefiere_bloque_doble in actualizaciones:
+            prio_m = 1 if preferencia_franja == "temprano" else 0
+            conn.execute(
+                """
+                UPDATE asignaturas
+                SET prioridad_manana = ?, preferencia_franja = ?, intensidad_franja = ?, prefiere_bloque_doble = ?
+                WHERE id = ?
+                """,
+                (
+                    prio_m,
+                    preferencia_franja,
+                    int(intensidad_franja),
+                    int(prefiere_bloque_doble),
+                    int(asignatura_id),
+                ),
+            )
+    return len(actualizaciones)
 
 
 def eliminar_asignatura(asignatura_id: int) -> None:
