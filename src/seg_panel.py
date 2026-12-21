@@ -296,15 +296,58 @@ def _render_tab_evaluaciones() -> None:
         ),
         unsafe_allow_html=True,
     )
+    # Desglose de puntaje por tipo de evaluación (evita mezclar escalas incompatibles como PAES + SIMCE + notas)
+    pt_por_tipo = (
+        df_f.groupby("tipo_evaluacion", as_index=False)
+        .agg(sum_pt=("sum_puntaje", "sum"), cnt_pt=("cnt_puntaje", "sum"), sum_ac=("sum_acierto", "sum"), cnt_ac=("cnt_acierto", "sum"))
+    )
+    pt_por_tipo = pt_por_tipo[pt_por_tipo["cnt_pt"] > 0].copy()
+    if not pt_por_tipo.empty:
+        pt_por_tipo["prom_pt"] = pt_por_tipo["sum_pt"] / pt_por_tipo["cnt_pt"]
+        pt_por_tipo["prom_ac"] = pt_por_tipo.apply(
+            lambda r: (r["sum_ac"] / r["cnt_ac"]) if r["cnt_ac"] > 0 else None, axis=1
+        )
+        pt_por_tipo = pt_por_tipo.sort_values("cnt_pt", ascending=False)
+
+    if len(pt_por_tipo) == 0:
+        pt_val_txt = "N/A"
+        pt_sub_txt = "Escala solo % Acierto"
+    elif len(pt_por_tipo) == 1:
+        r0 = pt_por_tipo.iloc[0]
+        pt_val_txt = f"{r0['prom_pt']:.0f} pts"
+        pt_sub_txt = f"{r0['tipo_evaluacion']} ({int(r0['cnt_pt']):,})".replace(",", ".")
+    else:
+        pt_val_txt = f"{len(pt_por_tipo)} escalas"
+        pt_sub_txt = "Desglosado abajo por evaluación"
+
     k5.markdown(
         _kpi_card(
             "Puntaje Promedio",
-            f"{prom_pt:.0f} pts" if prom_pt is not None else "N/A",
+            pt_val_txt,
             SEG_AZUL,
-            f"{int(cnt_pt):,} con puntaje".replace(",", ".") if cnt_pt > 0 else "Escala solo % Acierto",
+            pt_sub_txt,
         ),
         unsafe_allow_html=True,
     )
+
+    if len(pt_por_tipo) > 1:
+        with st.expander(
+            f"🎯 Puntaje promedio separado por tipo de evaluación ({len(pt_por_tipo)} escalas distintas — no se mezclan)",
+            expanded=True,
+        ):
+            n_cols_pt = min(4, len(pt_por_tipo))
+            cols_pt = st.columns(n_cols_pt)
+            for idx_pt, (_, rp) in enumerate(pt_por_tipo.iterrows()):
+                ac_txt = f" · {rp['prom_ac']:.1f}% acierto" if pd.notna(rp["prom_ac"]) else ""
+                cols_pt[idx_pt % n_cols_pt].markdown(
+                    _kpi_card(
+                        str(rp["tipo_evaluacion"]),
+                        f"{rp['prom_pt']:.1f} pts",
+                        SEG_CELESTE,
+                        f"{int(rp['cnt_pt']):,} con puntaje{ac_txt}".replace(",", "."),
+                    ),
+                    unsafe_allow_html=True,
+                )
 
     # 2. HALLAZGOS CLAVE (Datos importantes automáticos)
     col_agg = df_f.groupby("colegio", as_index=False).agg(
@@ -597,9 +640,14 @@ def _render_tab_evaluaciones() -> None:
         )
         st.plotly_chart(fig_hm, use_container_width=True)
 
-    # 5. TABLA DE FOCOS CRÍTICOS
-    st.markdown("### 🚨 Tabla de Focos Críticos (Colegio · Curso · Asignatura)")
-    focos = df_f.groupby(["colegio", "nivel", "curso", "asignatura", "tipo_evaluacion"], as_index=False).agg(
+    # 5. SECCIÓN VISUAL DE FOCOS CRÍTICOS (para priorizar cuando hay muchos cursos críticos)
+    st.divider()
+    st.markdown("### 🚨 Radar Visual de Focos Críticos (Colegio · Curso · Asignatura)")
+    st.caption(
+        "Resumen visual para detectar dónde se concentran los cursos críticos, qué 15 focos requieren intervención inmediata "
+        "y explorar el detalle filtrado por colegio."
+    )
+    focos_raw = df_f.groupby(["colegio", "nivel", "curso", "asignatura", "tipo_evaluacion"], as_index=False).agg(
         Rindieron=("total_rindio", "sum"),
         sum_ac=("sum_acierto", "sum"),
         cnt_ac=("cnt_acierto", "sum"),
@@ -608,9 +656,9 @@ def _render_tab_evaluaciones() -> None:
         b=("cnt_bueno", "sum"),
         ac=("cnt_aceptable", "sum"),
     )
-    focos["% Acierto"] = focos.apply(lambda r: round(r["sum_ac"] / r["cnt_ac"], 1) if r["cnt_ac"] > 0 else None, axis=1)
-    focos["con_t"] = focos["mb"] + focos["b"] + focos["ac"] + focos["insuf"]
-    focos["% Insuficiente"] = focos.apply(lambda r: round(100.0 * r["insuf"] / r["con_t"], 1) if r["con_t"] > 0 else None, axis=1)
+    focos_raw["% Acierto"] = focos_raw.apply(lambda r: round(r["sum_ac"] / r["cnt_ac"], 1) if r["cnt_ac"] > 0 else None, axis=1)
+    focos_raw["con_t"] = focos_raw["mb"] + focos_raw["b"] + focos_raw["ac"] + focos_raw["insuf"]
+    focos_raw["% Insuficiente"] = focos_raw.apply(lambda r: round(100.0 * r["insuf"] / r["con_t"], 1) if r["con_t"] > 0 else None, axis=1)
 
     def _semaforo_fila(r):
         ac_v = r["% Acierto"]
@@ -621,10 +669,210 @@ def _render_tab_evaluaciones() -> None:
             return "🟡 Alerta"
         return "🟢 OK"
 
-    focos["Semáforo"] = focos.apply(_semaforo_fila, axis=1)
-    solo_crit_ev = st.checkbox("Mostrar solo filas en 🔴 Crítico o 🟡 Alerta", value=False, key="sp_ev_only_crit")
-    if solo_crit_ev:
-        focos = focos[focos["Semáforo"].isin(["🔴 Crítico", "🟡 Alerta"])]
+    focos_raw["Semáforo"] = focos_raw.apply(_semaforo_fila, axis=1)
+    focos_raw["colegio_corto"] = focos_raw["colegio"].apply(lambda x: _acortar_etiqueta(x, 22))
+    focos_raw["foco_label"] = (
+        focos_raw["colegio_corto"] + " · " + focos_raw["curso"].astype(str) + " · " + focos_raw["asignatura"].astype(str)
+    )
+
+    # 5A. Contadores visuales de Semáforo
+    n_tot_f = len(focos_raw)
+    n_crit_f = int((focos_raw["Semáforo"] == "🔴 Crítico").sum())
+    n_aler_f = int((focos_raw["Semáforo"] == "🟡 Alerta").sum())
+    n_ok_f = int((focos_raw["Semáforo"] == "🟢 OK").sum())
+
+    fc1, fc2, fc3 = st.columns(3)
+    fc1.markdown(
+        _kpi_card(
+            "🔴 Cursos-Ramo en Crítico",
+            f"{n_crit_f:,}".replace(",", "."),
+            ROJO_CRITICO,
+            f"{(100.0 * n_crit_f / max(1, n_tot_f)):.1f}% del total ({n_tot_f} combinaciones)",
+        ),
+        unsafe_allow_html=True,
+    )
+    fc2.markdown(
+        _kpi_card(
+            "🟡 Cursos-Ramo en Alerta",
+            f"{n_aler_f:,}".replace(",", "."),
+            AMBAR_ALERTA,
+            f"{(100.0 * n_aler_f / max(1, n_tot_f)):.1f}% del total",
+        ),
+        unsafe_allow_html=True,
+    )
+    fc3.markdown(
+        _kpi_card(
+            "🟢 Cursos-Ramo OK",
+            f"{n_ok_f:,}".replace(",", "."),
+            VERDE_OK,
+            f"{(100.0 * n_ok_f / max(1, n_tot_f)):.1f}% del total",
+        ),
+        unsafe_allow_html=True,
+    )
+
+    # 5B. Concentración de focos críticos por Colegio (barra horizontal apilada)
+    st.markdown("#### 🏫 ¿Dónde se concentran los cursos críticos? (Cantidad de cursos-ramo por colegio)")
+    conc = focos_raw.groupby(["colegio_corto", "Semáforo"], as_index=False).size().rename(columns={"size": "Cantidad"})
+    piv_conc = conc.pivot(index="colegio_corto", columns="Semáforo", values="Cantidad").fillna(0)
+    for col_s in ["🔴 Crítico", "🟡 Alerta", "🟢 OK"]:
+        if col_s not in piv_conc.columns:
+            piv_conc[col_s] = 0
+    piv_conc = piv_conc.sort_values("🔴 Crítico", ascending=True)
+    fig_conc = go.Figure()
+    for col_s, clr_s, txt_c in [
+        ("🔴 Crítico", ROJO_CRITICO, "#FFFFFF"),
+        ("🟡 Alerta", AMBAR_ALERTA, "#0F172A"),
+        ("🟢 OK", VERDE_OK, "#FFFFFF"),
+    ]:
+        fig_conc.add_trace(
+            go.Bar(
+                y=piv_conc.index,
+                x=piv_conc[col_s],
+                name=col_s,
+                orientation="h",
+                marker_color=clr_s,
+                text=piv_conc[col_s].map(lambda v: f"{int(v)}" if v > 0 else ""),
+                textposition="inside",
+                textfont=dict(size=12, color=txt_c),
+            )
+        )
+    fig_conc.update_layout(
+        barmode="stack",
+        height=max(260, 48 * len(piv_conc.index) + 90),
+        margin=dict(l=10, r=25, t=35, b=30),
+        xaxis=dict(title="Cantidad de Cursos × Asignatura × Evaluación", gridcolor="#E2E8F0"),
+        yaxis=dict(title="", tickfont=dict(size=13)),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+        plot_bgcolor="#FFFFFF",
+    )
+    st.plotly_chart(fig_conc, use_container_width=True)
+
+    # 5C. Matriz de Cuadrantes de Riesgo (% Acierto vs % Insuficiente)
+    df_quad = focos_raw.dropna(subset=["% Acierto", "% Insuficiente"]).copy()
+    if not df_quad.empty:
+        st.markdown("#### 🎯 Matriz de Priorización: % Acierto vs % Insuficiente")
+        st.caption(
+            "Cada burbuja es un curso-asignatura (tamaño = cantidad de estudiantes). "
+            "Los puntos en la zona roja superior izquierda son los focos más urgentes de intervenir."
+        )
+        fig_q = px.scatter(
+            df_quad,
+            x="% Acierto",
+            y="% Insuficiente",
+            size="Rindieron",
+            size_max=28,
+            color="Semáforo",
+            color_discrete_map={"🔴 Crítico": ROJO_CRITICO, "🟡 Alerta": AMBAR_ALERTA, "🟢 OK": VERDE_OK},
+            custom_data=["colegio", "curso", "asignatura", "tipo_evaluacion", "Rindieron"],
+            opacity=0.82,
+        )
+        # Sombrear cuadrante crítico (arriba-izquierda) y cuadrante meta (abajo-derecha)
+        fig_q.add_shape(
+            type="rect",
+            x0=0,
+            x1=meta_acierto,
+            y0=max_insuf,
+            y1=100,
+            fillcolor="rgba(220, 38, 38, 0.08)",
+            line_width=0,
+            layer="below",
+        )
+        fig_q.add_shape(
+            type="rect",
+            x0=meta_acierto,
+            x1=100,
+            y0=0,
+            y1=max_insuf,
+            fillcolor="rgba(22, 163, 74, 0.08)",
+            line_width=0,
+            layer="below",
+        )
+        fig_q.add_vline(x=meta_acierto, line_dash="dash", line_color=SEG_AZUL, annotation_text=f"Meta Acierto {meta_acierto}%")
+        fig_q.add_hline(y=max_insuf, line_dash="dash", line_color=ROJO_CRITICO, annotation_text=f"Máx Insuf. {max_insuf}%")
+        fig_q.update_traces(
+            hovertemplate=(
+                "<b>%{customdata[0]}</b><br>"
+                "Curso: <b>%{customdata[1]}</b> · %{customdata[2]}<br>"
+                "Evaluación: %{customdata[3]}<br>"
+                "% Acierto: <b>%{x:.1f}%</b> · % Insuficiente: <b>%{y:.1f}%</b><br>"
+                "Rindieron: %{customdata[4]:,}<extra></extra>"
+            )
+        )
+        fig_q.update_layout(
+            height=480,
+            margin=dict(l=10, r=20, t=35, b=35),
+            xaxis=dict(range=[0, 102], title="% Acierto (más alto es mejor →)", ticksuffix="%", gridcolor="#E2E8F0"),
+            yaxis=dict(range=[0, 102], title="% Insuficiente (más alto es más crítico ↑)", ticksuffix="%", gridcolor="#E2E8F0"),
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0, title=""),
+            plot_bgcolor="#FFFFFF",
+        )
+        st.plotly_chart(fig_q, use_container_width=True)
+
+    # 5D. Top 15 Focos Más Urgentes (gráfico directo para acción inmediata)
+    top_crit = (
+        focos_raw[focos_raw["Semáforo"].isin(["🔴 Crítico", "🟡 Alerta"])]
+        .dropna(subset=["% Acierto"])
+        .sort_values(by=["% Acierto", "% Insuficiente"], ascending=[True, False])
+        .head(15)
+        .copy()
+    )
+    if not top_crit.empty:
+        st.markdown("#### 🔥 Top 15 Cursos-Asignatura Más Urgentes (menor % Acierto)")
+        top_plot = top_crit.sort_values("% Acierto", ascending=False)
+        fig_top = px.bar(
+            top_plot,
+            x="% Acierto",
+            y="foco_label",
+            orientation="h",
+            color="Semáforo",
+            color_discrete_map={"🔴 Crítico": ROJO_CRITICO, "🟡 Alerta": AMBAR_ALERTA},
+            text=top_plot.apply(
+                lambda r: f"  {r['% Acierto']:.1f}% acierto · {r['% Insuficiente']:.0f}% insuf."
+                if pd.notna(r["% Insuficiente"])
+                else f"  {r['% Acierto']:.1f}% acierto",
+                axis=1,
+            ),
+            custom_data=["colegio", "curso", "asignatura", "tipo_evaluacion", "Rindieron", "% Insuficiente"],
+        )
+        fig_top.update_traces(
+            textposition="outside",
+            textfont=dict(size=12, color="#0F172A"),
+            cliponaxis=False,
+            hovertemplate=(
+                "<b>%{customdata[0]}</b> · %{customdata[1]} · %{customdata[2]}<br>"
+                "Evaluación: %{customdata[3]}<br>"
+                "% Acierto: <b>%{x:.1f}%</b> · % Insuficiente: <b>%{customdata[5]}%</b><br>"
+                "Rindieron: %{customdata[4]:,}<extra></extra>"
+            ),
+        )
+        fig_top.add_vline(x=meta_acierto, line_dash="dash", line_color=SEG_AZUL, annotation_text=f"Meta {meta_acierto}%")
+        fig_top.update_layout(
+            height=max(420, 38 * len(top_plot) + 100),
+            margin=dict(l=10, r=155, t=35, b=30),
+            xaxis=dict(range=[0, 105], title="% Acierto", ticksuffix="%", gridcolor="#E2E8F0"),
+            yaxis=dict(title="", tickfont=dict(size=12)),
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0, title=""),
+            plot_bgcolor="#FFFFFF",
+        )
+        st.plotly_chart(fig_top, use_container_width=True)
+
+    # 5E. Explorador filtrado por Colegio y Semáforo (tabla ordenada y descargable)
+    st.markdown("#### 📋 Explorador Detallado por Colegio y Semáforo")
+    cf1, cf2 = st.columns([2, 1.5])
+    cols_foc = ["Todos los colegios"] + sorted(focos_raw["colegio"].dropna().unique().tolist())
+    sel_col_foc = cf1.selectbox("Filtrar detalle por colegio:", options=cols_foc, key="sp_foc_col_sel")
+    sel_sem_foc = cf2.multiselect(
+        "Estado del semáforo:",
+        options=["🔴 Crítico", "🟡 Alerta", "🟢 OK"],
+        default=["🔴 Crítico", "🟡 Alerta"],
+        key="sp_foc_sem_sel",
+    )
+
+    focos = focos_raw.copy()
+    if sel_col_foc != "Todos los colegios":
+        focos = focos[focos["colegio"] == sel_col_foc]
+    if sel_sem_foc:
+        focos = focos[focos["Semáforo"].isin(sel_sem_foc)]
 
     focos = focos.rename(
         columns={
@@ -647,7 +895,7 @@ def _render_tab_evaluaciones() -> None:
         },
     )
     st.download_button(
-        "⬇️ Descargar Focos Críticos (CSV)",
+        "⬇️ Descargar Focos Críticos filtrados (CSV)",
         data=focos.to_csv(index=False).encode("utf-8-sig"),
         file_name="seg_panel_focos_criticos.csv",
         mime="text/csv",
