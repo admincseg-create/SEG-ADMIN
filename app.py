@@ -9,6 +9,7 @@ from typing import Dict
 
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 
 BASE_DIR = Path(__file__).resolve().parent
 if str(BASE_DIR) not in sys.path:
@@ -25,6 +26,7 @@ from src.database import (
     actualizar_ciclo_curso,
     actualizar_colegio,
     actualizar_electivo,
+    actualizar_panel_admin,
     actualizar_profesor,
     aplicar_jornada_a_matriz_profesor,
     aplicar_jornada_almuerzos_turnos,
@@ -33,12 +35,14 @@ from src.database import (
     crear_colegio,
     crear_curso,
     crear_electivo,
+    crear_panel_admin,
     crear_profesor,
     db_esta_vacia,
     eliminar_asignatura,
     eliminar_carga_academica,
     eliminar_curso,
     eliminar_electivo,
+    eliminar_panel_admin,
     eliminar_profesor,
     eliminar_regla,
     establecer_colegio_activo,
@@ -62,6 +66,7 @@ from src.database import (
     listar_colegios,
     listar_cursos,
     listar_electivos,
+    listar_paneles_admin,
     listar_profesores,
     listar_reemplazos,
     listar_reglas,
@@ -78,6 +83,7 @@ from src.database import (
     obtener_indisponibilidades,
     obtener_info_bloques_clase,
     obtener_jornada_profesor,
+    obtener_resumen_red_colegios,
     registrar_reemplazo,
     registrar_reemplazo_electivo,
     toggle_regla,
@@ -264,8 +270,392 @@ def _limpiar_estado_sesion_colegio():
             del st.session_state[k]
 
 
+def _render_gestion_colegios_admin(colegios: list, key_prefix: str = "adm") -> None:
+    """Bloque reutilizable para renombrar colegios, configurar PIN o crear un colegio nuevo."""
+    mapa_col = {c["nombre"]: c for c in colegios}
+    nombres_col = list(mapa_col.keys())
+    st.caption(
+        "Cada colegio tiene su propio esquema aislado en Supabase (`seg_admin_<colegio>`). "
+        "Renombrar un colegio o cambiar su clave **no borra ni mueve sus datos**."
+    )
+    tab_ren, tab_new = st.tabs(["✏️ Renombrar / Clave", "➕ Nuevo colegio"])
+    with tab_ren:
+        with st.form(f"form_editar_colegio_{key_prefix}"):
+            c_edit_nom = st.selectbox("Colegio a editar", options=nombres_col, key=f"sel_edit_col_{key_prefix}")
+            c_obj = mapa_col[c_edit_nom]
+            nuevo_nom = st.text_input("Nombre oficial del colegio", value=c_obj["nombre"])
+            nuevo_pin = st.text_input(
+                "Clave / PIN de acceso (déjalo vacío para acceso sin clave)",
+                value=c_obj.get("pin_acceso") or "",
+                type="password",
+            )
+            st.caption(f"Esquema de base de datos: `seg_admin_{c_obj['slug']}`")
+            if st.form_submit_button("💾 Guardar cambios del colegio", use_container_width=True):
+                if not nuevo_nom.strip():
+                    st.error("El nombre no puede estar vacío.")
+                else:
+                    try:
+                        actualizar_colegio(c_obj["id"], nuevo_nom.strip(), nuevo_pin.strip())
+                        st.session_state.pop("_estado_bd_cache", None)
+                        st.session_state.pop("_resumen_red_cache", None)
+                        st.success(f"Colegio actualizado: **{nuevo_nom.strip()}**.")
+                        st.rerun()
+                    except Exception as ex:
+                        st.error(f"No se pudo actualizar: {ex}")
+    with tab_new:
+        with st.form(f"form_nuevo_colegio_{key_prefix}"):
+            nom_nuevo_c = st.text_input("Nombre del nuevo colegio", placeholder="Ej. Colegio San Alberto")
+            pin_nuevo_c = st.text_input(
+                "Clave / PIN inicial (opcional)",
+                type="password",
+                placeholder="Ej. 2027",
+            )
+            if st.form_submit_button("➕ Crear colegio con base independiente", use_container_width=True):
+                if not nom_nuevo_c.strip():
+                    st.error("Escribe un nombre para el colegio.")
+                else:
+                    try:
+                        creado = crear_colegio(nom_nuevo_c.strip(), pin_nuevo_c.strip())
+                        st.session_state.pop("_estado_bd_cache", None)
+                        st.session_state.pop("_resumen_red_cache", None)
+                        st.success(
+                            f"Colegio **{creado['nombre']}** creado (esquema `seg_admin_{creado['slug']}`)."
+                        )
+                        st.rerun()
+                    except Exception as ex:
+                        st.error(f"No se pudo crear: {ex}")
+
+
+def _render_portal_inicio(estado_bd: Dict) -> None:
+    """Pantalla de inicio unificada: Gestión de Colegios vs Administración."""
+    st.markdown('<div class="seg-color-bar"></div>', unsafe_allow_html=True)
+    logo_b64 = _logo_base64()
+    img_html = (
+        f'<img src="data:image/png;base64,{logo_b64}" style="height:68px; margin-bottom:6px;" />'
+        if logo_b64
+        else ""
+    )
+    _, col_c, _ = st.columns([0.5, 3.2, 0.5])
+    with col_c:
+        st.markdown(
+            f"""
+            <div style="text-align:center; background:#FFFFFF; border:1px solid #E3EAF3;
+                        border-top:5px solid {SEG_AZUL}; border-radius:14px; padding:24px 26px 18px 26px;
+                        box-shadow:0 4px 14px rgba(7,72,145,0.08); margin-bottom:16px;">
+                {img_html}
+                <div style="font-size:1.65rem; font-weight:800; color:{SEG_AZUL};">Portal Fundación SEG</div>
+                <div style="font-size:0.95rem; color:#4A5B70; margin-top:4px;">
+                    Plataforma unificada de gestión diaria de colegios y paneles de administración de la red
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        if estado_bd["usando_supabase"]:
+            st.success(
+                f"🟢 **Conectado a Supabase (PostgreSQL)** · {estado_bd['total_colegios']} colegio(s) activos en la red."
+            )
+        else:
+            st.warning(
+                "🟡 **Modo local (SQLite)** — No se detectó `DATABASE_URL` en Secrets."
+            )
+
+        c_col, c_adm = st.columns(2, gap="large")
+        with c_col:
+            with st.container(border=True):
+                st.markdown(
+                    f"""
+                    <div style="border-top:5px solid {SEG_AZUL}; padding-top:12px; min-height:175px;">
+                        <div style="font-size:1.3rem; font-weight:800; color:{SEG_AZUL}; margin-bottom:8px;">
+                            🏫 Gestión de Colegios
+                        </div>
+                        <div style="font-size:0.92rem; color:#334155; line-height:1.45;">
+                            Entra al perfil de cualquiera de los colegios de la red para trabajar en su base de datos independiente:
+                            <b>horarios, mallas MINEDUC, docentes, disponibilidad, electivos y reemplazos del día a día</b>.
+                        </div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+                if st.button("🏫 Entrar a Gestión de Colegios", type="primary", use_container_width=True):
+                    st.session_state["portal_modo"] = "colegios"
+                    st.rerun()
+
+        with c_adm:
+            with st.container(border=True):
+                st.markdown(
+                    f"""
+                    <div style="border-top:5px solid {SEG_VERDE}; padding-top:12px; min-height:175px;">
+                        <div style="font-size:1.3rem; font-weight:800; color:{SEG_AZUL}; margin-bottom:8px;">
+                            📊 Administración
+                        </div>
+                        <div style="font-size:0.92rem; color:#334155; line-height:1.45;">
+                            Accede dentro de la misma página a todos los <b>paneles de gestión y seguimiento educativo (SEG-Panel)</b>,
+                            el <b>resumen operativo de los 5 colegios</b> y la configuración de establecimientos y accesos.
+                        </div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+                if st.button("📊 Entrar a Administración", type="primary", use_container_width=True):
+                    st.session_state["portal_modo"] = "administracion"
+                    st.rerun()
+
+
+def _render_modulo_administracion(estado_bd: Dict) -> None:
+    """Módulo central de Administración con paneles embebidos (SEG-Panel y otros), resumen de red y gestión de colegios."""
+    with st.sidebar:
+        st.markdown('<div class="seg-color-bar"></div>', unsafe_allow_html=True)
+        if LOGO_PATH.exists():
+            cl, cc, cr = st.columns([1, 3, 1])
+            cc.image(str(LOGO_PATH), use_container_width=True)
+        st.markdown(
+            f"<div style='text-align:center; margin-top:-4px; margin-bottom:10px;'>"
+            f"<div style='font-size:1.05rem; font-weight:800; color:{SEG_AZUL};'>Administración SEG</div>"
+            f"<div style='font-size:0.8rem; color:#55657A;'>Paneles y Vista de Red</div>"
+            f"</div>",
+            unsafe_allow_html=True,
+        )
+        badge_bd = (
+            "<span style='color:#15803D; font-weight:700;'>🟢 Supabase activo</span>"
+            if estado_bd.get("usando_supabase") and estado_bd.get("conectado")
+            else "<span style='color:#B45309; font-weight:700;'>🟡 SQLite local</span>"
+        )
+        st.markdown(
+            f"<div style='background:#FFFFFF; border:1px solid #DCE5F0; border-left:4px solid {SEG_VERDE}; "
+            f"border-radius:8px; padding:8px 10px; margin-bottom:10px; font-size:0.82rem;'>"
+            f"{badge_bd}<br><b>{estado_bd.get('total_colegios', 0)}</b> colegios activos en la red"
+            f"</div>",
+            unsafe_allow_html=True,
+        )
+        if st.button("🏠 Volver al Inicio", use_container_width=True):
+            st.session_state["portal_modo"] = "inicio"
+            st.rerun()
+        if st.button("🏫 Ir a Gestión de Colegios", type="primary", use_container_width=True):
+            st.session_state["portal_modo"] = "colegios"
+            st.rerun()
+
+    st.markdown('<div class="seg-color-bar"></div>', unsafe_allow_html=True)
+    logo_b64 = _logo_base64()
+    img_hdr = f'<img src="data:image/png;base64,{logo_b64}" />' if logo_b64 else ""
+    st.markdown(
+        f"""
+        <div class="seg-header">
+            {img_hdr}
+            <div>
+                <div class="seg-header-title">Administración · Paneles Fundación SEG</div>
+                <div class="seg-header-sub">
+                    Acceso unificado a SEG-Panel, paneles de gestión, resumen operativo de la red y configuración de colegios
+                </div>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    tab_paneles, tab_red, tab_colegios = st.tabs(
+        ["📈 Paneles (SEG-Panel y más)", "🏫 Resumen Operativo de la Red", "⚙️ Colegios y Accesos"]
+    )
+
+    with tab_paneles:
+        paneles = listar_paneles_admin(solo_activos=True)
+        if paneles:
+            opciones_p = [f"{p.get('icono') or '📊'} {p['nombre']}" for p in paneles]
+            idx_sel = 0
+            if len(paneles) > 1:
+                sel_lbl = st.radio(
+                    "Selecciona el panel a visualizar:",
+                    options=opciones_p,
+                    horizontal=True,
+                    key="radio_panel_admin",
+                )
+                idx_sel = opciones_p.index(sel_lbl)
+            panel_act = paneles[idx_sel]
+            url_panel = (panel_act.get("url") or "").strip()
+
+            c_desc, c_alto, c_link = st.columns([3.2, 1.3, 1.3])
+            with c_desc:
+                st.markdown(f"### {panel_act.get('icono') or '📊'} {panel_act['nombre']}")
+                if panel_act.get("descripcion"):
+                    st.caption(panel_act["descripcion"])
+            with c_alto:
+                alto_panel = st.selectbox(
+                    "Alto de vista",
+                    options=[760, 900, 1100, 1300],
+                    index=1,
+                    format_func=lambda v: f"{v} px",
+                    key="alto_iframe_panel",
+                )
+            with c_link:
+                st.markdown("<div style='height:26px'></div>", unsafe_allow_html=True)
+                if url_panel:
+                    st.link_button("🔗 Abrir en pestaña nueva", url_panel, use_container_width=True)
+
+            if url_panel:
+                components.iframe(url_panel, height=alto_panel, scrolling=True)
+            else:
+                st.info(
+                    f"Todavía no hay una dirección web configurada para **{panel_act['nombre']}**. "
+                    "Pégala aquí una sola vez (por ejemplo tu enlace de Vercel de SEG-Panel) y quedará guardada en Supabase para todo el equipo."
+                )
+                with st.form(f"form_url_rapida_{panel_act['id']}"):
+                    url_in = st.text_input(
+                        "Dirección web pública del panel",
+                        placeholder="Pega aquí el enlace completo de tu panel en Vercel o web",
+                    )
+                    if st.form_submit_button("💾 Guardar enlace y cargar panel", type="primary"):
+                        u_clean = url_in.strip()
+                        if not u_clean.startswith(("http://", "https://")):
+                            st.error("El enlace debe comenzar con http:// o https://.")
+                        else:
+                            actualizar_panel_admin(
+                                panel_act["id"],
+                                panel_act["nombre"],
+                                u_clean,
+                                panel_act.get("descripcion", ""),
+                                panel_act.get("icono", "📊"),
+                            )
+                            st.success("Enlace guardado. Cargando panel...")
+                            st.rerun()
+
+        st.divider()
+        with st.expander("⚙️ Administrar paneles (editar enlaces o agregar nuevos paneles)", expanded=not paneles):
+            t_ed_p, t_new_p = st.tabs(["✏️ Editar / Eliminar panel", "➕ Agregar nuevo panel"])
+            with t_ed_p:
+                if not paneles:
+                    st.info("Aún no hay paneles registrados.")
+                else:
+                    mapa_p = {p["nombre"]: p for p in paneles}
+                    nom_p_sel = st.selectbox("Panel a editar", options=list(mapa_p.keys()), key="sel_ed_panel")
+                    p_obj = mapa_p[nom_p_sel]
+                    with st.form("form_editar_panel_admin"):
+                        c1, c2 = st.columns([3, 1])
+                        n_nom = c1.text_input("Nombre del panel", value=p_obj["nombre"])
+                        n_ico = c2.text_input("Ícono", value=p_obj.get("icono") or "📊")
+                        n_url = st.text_input(
+                            "Enlace del panel",
+                            value=p_obj.get("url") or "",
+                            placeholder="Pega aquí el enlace completo del panel",
+                        )
+                        n_desc = st.text_input("Descripción breve", value=p_obj.get("descripcion") or "")
+                        b_g, b_e = st.columns([3, 1])
+                        if b_g.form_submit_button("💾 Guardar panel", type="primary", use_container_width=True):
+                            if not n_nom.strip():
+                                st.error("El nombre no puede estar vacío.")
+                            else:
+                                actualizar_panel_admin(p_obj["id"], n_nom, n_url, n_desc, n_ico)
+                                st.success("Panel actualizado.")
+                                st.rerun()
+                        if b_e.form_submit_button("🗑️ Eliminar", use_container_width=True):
+                            eliminar_panel_admin(p_obj["id"])
+                            st.success("Panel eliminado.")
+                            st.rerun()
+            with t_new_p:
+                with st.form("form_nuevo_panel_admin"):
+                    c1, c2 = st.columns([3, 1])
+                    add_nom = c1.text_input("Nombre del nuevo panel", placeholder="Ej. Panel Financiero / Asistencia")
+                    add_ico = c2.text_input("Ícono", value="📊")
+                    add_url = st.text_input("Enlace público del panel", placeholder="Pega aquí el enlace completo")
+                    add_desc = st.text_input("Descripción breve", placeholder="Ej. Reporte mensual de gestión")
+                    if st.form_submit_button("➕ Agregar panel a Administración", type="primary", use_container_width=True):
+                        if not add_nom.strip():
+                            st.error("Escribe un nombre para el panel.")
+                        else:
+                            try:
+                                crear_panel_admin(add_nom, add_url, add_desc, add_ico)
+                                st.success(f"Panel **{add_nom.strip()}** agregado.")
+                                st.rerun()
+                            except Exception as ex:
+                                st.error(f"No se pudo agregar: {ex}")
+
+    with tab_red:
+        c_tit_r, c_ref_r = st.columns([3.5, 1])
+        c_tit_r.subheader("Estado operativo de los colegios de la red")
+        if c_ref_r.button("🔄 Actualizar datos", use_container_width=True):
+            st.session_state.pop("_resumen_red_cache", None)
+            st.rerun()
+
+        resumen = st.session_state.get("_resumen_red_cache")
+        if resumen is None:
+            with st.spinner("Consultando estado de los colegios en Supabase..."):
+                resumen = obtener_resumen_red_colegios()
+                st.session_state["_resumen_red_cache"] = resumen
+
+        tot_cursos = sum(r["cursos"] for r in resumen)
+        tot_profs = sum(r["profesores"] for r in resumen)
+        tot_reemp = sum(r["reemplazos"] for r in resumen)
+
+        k1, k2, k3, k4 = st.columns(4)
+        k1.markdown(
+            f'<div class="seg-kpi" style="border-top:4px solid {SEG_AZUL};">'
+            f'<div class="seg-kpi-label">Colegios activos</div><div class="seg-kpi-val">{len(resumen)}</div></div>',
+            unsafe_allow_html=True,
+        )
+        k2.markdown(
+            f'<div class="seg-kpi" style="border-top:4px solid {SEG_VERDE};">'
+            f'<div class="seg-kpi-label">Total cursos</div><div class="seg-kpi-val">{tot_cursos}</div></div>',
+            unsafe_allow_html=True,
+        )
+        k3.markdown(
+            f'<div class="seg-kpi" style="border-top:4px solid {SEG_MORADO};">'
+            f'<div class="seg-kpi-label">Total docentes</div><div class="seg-kpi-val">{tot_profs}</div></div>',
+            unsafe_allow_html=True,
+        )
+        k4.markdown(
+            f'<div class="seg-kpi" style="border-top:4px solid {SEG_NARANJO};">'
+            f'<div class="seg-kpi-label">Reemplazos reg.</div><div class="seg-kpi-val">{tot_reemp}</div></div>',
+            unsafe_allow_html=True,
+        )
+
+        df_red = pd.DataFrame(
+            [
+                {
+                    "Establecimiento": r["nombre"],
+                    "Cursos": r["cursos"],
+                    "Docentes": r["profesores"],
+                    "Asignaturas": r["asignaturas"],
+                    "Bloques programados": r["bloques_horario"],
+                    "Reemplazos": r["reemplazos"],
+                    "Clave": "🔒 Sí" if r["tiene_clave"] else "Abierto",
+                    "Estado BD": "✅ Activa" if r["inicializado"] else "🆕 Sin inicializar",
+                }
+                for r in resumen
+            ]
+        )
+        st.dataframe(df_red, use_container_width=True, hide_index=True)
+
+        colegios_all = listar_colegios(solo_activos=True)
+        mapa_jump = {c["nombre"]: c for c in colegios_all}
+        if mapa_jump:
+            st.markdown("#### Acceso rápido a un colegio")
+            cj1, cj2 = st.columns([3, 1.3])
+            nom_jump = cj1.selectbox(
+                "Abrir directamente en Gestión de Colegios:",
+                options=list(mapa_jump.keys()),
+                key="sel_jump_colegio",
+                label_visibility="collapsed",
+            )
+            if cj2.button("🏫 Abrir colegio", type="primary", use_container_width=True):
+                col_obj = mapa_jump[nom_jump]
+                _limpiar_estado_sesion_colegio()
+                st.session_state["portal_modo"] = "colegios"
+                st.session_state["colegio_activo"] = col_obj
+                establecer_colegio_activo(col_obj["slug"])
+                inited_slugs = st.session_state.setdefault("_db_inited_slugs", set())
+                if col_obj["slug"] not in inited_slugs:
+                    init_db()
+                    inited_slugs.add(col_obj["slug"])
+                st.rerun()
+
+    with tab_colegios:
+        st.subheader("Administrar establecimientos de la red")
+        colegios_cfg = listar_colegios(solo_activos=True)
+        _render_gestion_colegios_admin(colegios_cfg, key_prefix="adm_tab")
+
+
 def _render_acceso_colegio() -> Dict:
-    """Pantalla de inicio de sesión / selección de perfil por colegio con verificación en vivo de Supabase."""
+    """Enrutador principal: Inicio unificado -> Gestión de Colegios o Administración."""
     try:
         if not st.session_state.get("_master_db_init_ok"):
             init_master_db()
@@ -285,6 +675,17 @@ def _render_acceso_colegio() -> Dict:
         )
         st.stop()
 
+    modo = st.session_state.get("portal_modo", "inicio")
+
+    if modo == "inicio":
+        _render_portal_inicio(estado_bd)
+        st.stop()
+
+    if modo == "administracion":
+        _render_modulo_administracion(estado_bd)
+        st.stop()
+
+    # Modo "colegios": si ya hay un colegio activo, continuar a la app del colegio
     colegio_activo = st.session_state.get("colegio_activo")
     if colegio_activo:
         slug_act = colegio_activo["slug"]
@@ -296,10 +697,18 @@ def _render_acceso_colegio() -> Dict:
         estado_bd["esquema_colegio"] = obtener_esquema_activo() if estado_bd.get("usando_supabase") else f"seg_admin_{slug_act}.db"
         return colegio_activo
 
-    # Pantalla centrada de acceso por colegio
+    # Pantalla centrada de selección de colegio dentro de Gestión de Colegios
     _, col_centro, _ = st.columns([1, 2.2, 1])
     with col_centro:
         st.markdown('<div class="seg-color-bar"></div>', unsafe_allow_html=True)
+        nav_l, nav_r = st.columns(2)
+        if nav_l.button("← Volver al Inicio", use_container_width=True):
+            st.session_state["portal_modo"] = "inicio"
+            st.rerun()
+        if nav_r.button("📊 Ir a Administración", use_container_width=True):
+            st.session_state["portal_modo"] = "administracion"
+            st.rerun()
+
         logo_b64_login = _logo_base64()
         img_login = (
             f'<img src="data:image/png;base64,{logo_b64_login}" style="height:64px; margin-bottom:6px;" />'
@@ -310,9 +719,9 @@ def _render_acceso_colegio() -> Dict:
             f"""
             <div style="text-align:center; background:#FFFFFF; border:1px solid #E3EAF3;
                         border-top:5px solid {SEG_AZUL}; border-radius:14px; padding:22px 24px 16px 24px;
-                        box-shadow:0 4px 14px rgba(7,72,145,0.08); margin-bottom:14px;">
+                        box-shadow:0 4px 14px rgba(7,72,145,0.08); margin-bottom:14px; margin-top:8px;">
                 {img_login}
-                <div style="font-size:1.45rem; font-weight:800; color:{SEG_AZUL};">SEG-Admin · Red de Colegios</div>
+                <div style="font-size:1.45rem; font-weight:800; color:{SEG_AZUL};">Gestión de Colegios · Red SEG</div>
                 <div style="font-size:0.9rem; color:#4A5B70; margin-top:4px;">
                     Selecciona tu establecimiento para trabajar en su base de datos independiente
                 </div>
@@ -323,13 +732,11 @@ def _render_acceso_colegio() -> Dict:
 
         if estado_bd["usando_supabase"]:
             st.success(
-                f"🟢 **Conectado a Supabase (PostgreSQL)** · Registro maestro: `{estado_bd['esquema_maestro']}` "
-                f"(aislado de SEG-Panel) · {estado_bd['total_colegios']} colegio(s) disponibles."
+                f"🟢 **Conectado a Supabase (PostgreSQL)** · {estado_bd['total_colegios']} colegio(s) disponibles."
             )
         else:
             st.warning(
-                "🟡 **Modo local (SQLite)** — No se detectó `DATABASE_URL` en Secrets. "
-                "En Streamlit Cloud, agrega `DATABASE_URL` en *Settings → Secrets* para guardar en Supabase."
+                "🟡 **Modo local (SQLite)** — No se detectó `DATABASE_URL` en Secrets."
             )
 
         colegios = listar_colegios(solo_activos=True)
@@ -361,54 +768,7 @@ def _render_acceso_colegio() -> Dict:
                     st.rerun()
 
         with st.expander("⚙️ Administrar colegios (renombrar, crear o configurar clave)", expanded=False):
-            st.caption(
-                "Cada colegio tiene su propio esquema aislado en Supabase (`seg_admin_<colegio>`). "
-                "Renombrar un colegio o cambiar su clave **no borra ni mueve sus datos**."
-            )
-            tab_ren, tab_new = st.tabs(["✏️ Renombrar / Clave", "➕ Nuevo colegio"])
-            with tab_ren:
-                with st.form("form_editar_colegio"):
-                    c_edit_nom = st.selectbox("Colegio a editar", options=nombres_col, key="sel_edit_col")
-                    c_obj = mapa_col[c_edit_nom]
-                    nuevo_nom = st.text_input("Nombre oficial del colegio", value=c_obj["nombre"])
-                    nuevo_pin = st.text_input(
-                        "Clave / PIN de acceso (déjalo vacío para acceso sin clave)",
-                        value=c_obj.get("pin_acceso") or "",
-                        type="password",
-                    )
-                    st.caption(f"Esquema de base de datos: `seg_admin_{c_obj['slug']}`")
-                    if st.form_submit_button("💾 Guardar cambios del colegio", use_container_width=True):
-                        if not nuevo_nom.strip():
-                            st.error("El nombre no puede estar vacío.")
-                        else:
-                            try:
-                                actualizar_colegio(c_obj["id"], nuevo_nom.strip(), nuevo_pin.strip())
-                                st.session_state.pop("_estado_bd_cache", None)
-                                st.success(f"Colegio actualizado: **{nuevo_nom.strip()}**.")
-                                st.rerun()
-                            except Exception as ex:
-                                st.error(f"No se pudo actualizar: {ex}")
-            with tab_new:
-                with st.form("form_nuevo_colegio"):
-                    nom_nuevo_c = st.text_input("Nombre del nuevo colegio", placeholder="Ej. Colegio San Alberto")
-                    pin_nuevo_c = st.text_input(
-                        "Clave / PIN inicial (opcional)",
-                        type="password",
-                        placeholder="Ej. 2027",
-                    )
-                    if st.form_submit_button("➕ Crear colegio con base independiente", use_container_width=True):
-                        if not nom_nuevo_c.strip():
-                            st.error("Escribe un nombre para el colegio.")
-                        else:
-                            try:
-                                creado = crear_colegio(nom_nuevo_c.strip(), pin_nuevo_c.strip())
-                                st.session_state.pop("_estado_bd_cache", None)
-                                st.success(
-                                    f"Colegio **{creado['nombre']}** creado (esquema `seg_admin_{creado['slug']}`)."
-                                )
-                                st.rerun()
-                            except Exception as ex:
-                                st.error(f"No se pudo crear: {ex}")
+            _render_gestion_colegios_admin(colegios, key_prefix="login")
 
     st.stop()
 
@@ -978,6 +1338,15 @@ with st.sidebar:
     if st.button("🔄 Cambiar colegio", use_container_width=True):
         _limpiar_estado_sesion_colegio()
         st.session_state.pop("colegio_activo", None)
+        st.session_state["portal_modo"] = "colegios"
+        st.rerun()
+
+    b_adm, b_ini = st.columns(2)
+    if b_adm.button("📊 Admin", use_container_width=True, help="Ir a Administración y Paneles"):
+        st.session_state["portal_modo"] = "administracion"
+        st.rerun()
+    if b_ini.button("🏠 Inicio", use_container_width=True, help="Volver al Portal Inicio"):
+        st.session_state["portal_modo"] = "inicio"
         st.rerun()
 
     k1, k2 = st.columns(2)

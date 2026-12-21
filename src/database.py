@@ -292,6 +292,16 @@ def init_master_db() -> None:
                 activo INTEGER NOT NULL DEFAULT 1,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
+            CREATE TABLE IF NOT EXISTS paneles_admin (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                nombre TEXT NOT NULL UNIQUE,
+                descripcion TEXT NOT NULL DEFAULT '',
+                url TEXT NOT NULL DEFAULT '',
+                icono TEXT NOT NULL DEFAULT '📊',
+                orden INTEGER NOT NULL DEFAULT 1,
+                activo INTEGER NOT NULL DEFAULT 1,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
             """
         )
         cnt = conn.execute("SELECT COUNT(*) FROM colegios").fetchone()[0]
@@ -312,6 +322,108 @@ def init_master_db() -> None:
                         "UPDATE colegios SET nombre = ? WHERE slug = ? AND nombre = ?",
                         (nombre_seg, slug_seg, f"Colegio {idx}"),
                     )
+
+        cnt_pan = conn.execute("SELECT COUNT(*) FROM paneles_admin").fetchone()[0]
+        if cnt_pan == 0:
+            url_def = _obtener_seg_panel_url_default()
+            conn.execute(
+                "INSERT INTO paneles_admin (nombre, descripcion, url, icono, orden, activo) VALUES (?, ?, ?, ?, 1, 1)",
+                (
+                    "SEG-Panel · Seguimiento Educativo",
+                    "Evaluaciones, Asistencia, Lectura, Cruce 360°, Mapa de Calor y Focos Críticos.",
+                    url_def,
+                    "📈",
+                ),
+            )
+
+
+def _obtener_seg_panel_url_default() -> str:
+    try:
+        import streamlit as st
+        if "SEG_PANEL_URL" in st.secrets and st.secrets["SEG_PANEL_URL"]:
+            return str(st.secrets["SEG_PANEL_URL"]).strip()
+    except Exception:
+        pass
+    return os.environ.get("SEG_PANEL_URL", "").strip()
+
+
+def listar_paneles_admin(solo_activos: bool = True) -> List[Dict]:
+    with get_master_connection() as conn:
+        q = "SELECT * FROM paneles_admin"
+        if solo_activos:
+            q += " WHERE activo = 1"
+        q += " ORDER BY orden ASC, id ASC"
+        return [dict(r) for r in conn.execute(q).fetchall()]
+
+
+def crear_panel_admin(nombre: str, url: str, descripcion: str = "", icono: str = "📊") -> Dict:
+    with get_master_connection() as conn:
+        max_ord = conn.execute("SELECT COALESCE(MAX(orden), 0) FROM paneles_admin").fetchone()[0]
+        cur = conn.execute(
+            "INSERT INTO paneles_admin (nombre, descripcion, url, icono, orden, activo) VALUES (?, ?, ?, ?, ?, 1)",
+            (nombre.strip(), (descripcion or "").strip(), (url or "").strip(), (icono or "📊").strip(), int(max_ord) + 1),
+        )
+        pid = cur.lastrowid
+        row = conn.execute("SELECT * FROM paneles_admin WHERE id = ?", (pid,)).fetchone()
+        return dict(row) if row else {"id": pid, "nombre": nombre.strip(), "url": (url or "").strip()}
+
+
+def actualizar_panel_admin(panel_id: int, nombre: str, url: str, descripcion: str = "", icono: str = "📊") -> None:
+    with get_master_connection() as conn:
+        conn.execute(
+            "UPDATE paneles_admin SET nombre = ?, url = ?, descripcion = ?, icono = ? WHERE id = ?",
+            (nombre.strip(), (url or "").strip(), (descripcion or "").strip(), (icono or "📊").strip(), int(panel_id)),
+        )
+
+
+def eliminar_panel_admin(panel_id: int) -> None:
+    with get_master_connection() as conn:
+        conn.execute("DELETE FROM paneles_admin WHERE id = ?", (int(panel_id),))
+
+
+def obtener_resumen_red_colegios() -> List[Dict]:
+    """Devuelve métricas operativas resumidas de todos los colegios activos de la red."""
+    colegios = listar_colegios(solo_activos=True)
+    slug_previo = obtener_slug_activo()
+    resultados = []
+    try:
+        for col in colegios:
+            slug = col["slug"]
+            establecer_colegio_activo(slug)
+            item = {
+                "id": col["id"],
+                "nombre": col["nombre"],
+                "slug": slug,
+                "tiene_clave": bool((col.get("pin_acceso") or "").strip()),
+                "cursos": 0,
+                "profesores": 0,
+                "asignaturas": 0,
+                "bloques_horario": 0,
+                "reemplazos": 0,
+                "inicializado": False,
+            }
+            try:
+                if not usando_supabase():
+                    db_file = BASE_DB_DIR / f"seg_admin_{slug}.db"
+                    if not db_file.exists():
+                        resultados.append(item)
+                        continue
+                with get_connection() as conn:
+                    item["cursos"] = int(conn.execute("SELECT COUNT(*) FROM cursos").fetchone()[0])
+                    item["profesores"] = int(conn.execute("SELECT COUNT(*) FROM profesores").fetchone()[0])
+                    item["asignaturas"] = int(conn.execute("SELECT COUNT(*) FROM asignaturas").fetchone()[0])
+                    h_reg = int(conn.execute("SELECT COUNT(*) FROM horario_generado").fetchone()[0])
+                    h_el = int(conn.execute("SELECT COUNT(*) FROM horario_electivos").fetchone()[0])
+                    item["bloques_horario"] = h_reg + h_el
+                    item["reemplazos"] = int(conn.execute("SELECT COUNT(*) FROM reemplazos").fetchone()[0])
+                    item["inicializado"] = True
+            except Exception:
+                # El colegio aún no tiene tablas inicializadas en Supabase
+                pass
+            resultados.append(item)
+    finally:
+        establecer_colegio_activo(slug_previo)
+    return resultados
 
 
 def listar_colegios(solo_activos: bool = True) -> List[Dict]:
