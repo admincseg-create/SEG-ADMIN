@@ -1464,35 +1464,369 @@ def _render_tab_cruce_360() -> None:
 
     df_sc = df_f.dropna(subset=["asistencia_pct", "promedio_acierto"]).copy()
     if not df_sc.empty:
-        st.markdown("### 🎯 Cruce Asistencia (%) vs % Acierto Académico")
-        st.caption("Cuadrante inferior izquierdo = estudiantes con baja asistencia (<85%) y bajo acierto (<60%).")
-        df_sc["Riesgo Lector"] = df_sc["riesgo_lector"].map({True: "🔴 Riesgo Lector", False: "🟢 Sin Riesgo"}).fillna("⚪ Sin dato lectura")
-        fig_sc = px.scatter(
-            df_sc.head(2500),
-            x="asistencia_pct",
-            y="promedio_acierto",
-            color="Riesgo Lector",
-            color_discrete_map={
-                "🔴 Riesgo Lector": ROJO_CRITICO,
-                "🟢 Sin Riesgo": VERDE_OK,
-                "⚪ Sin dato lectura": "#64748B",
-            },
-            hover_data=["estudiante", "colegio", "curso", "palabras_por_minuto"],
-            labels={"asistencia_pct": "% Asistencia", "promedio_acierto": "% Acierto"},
-            opacity=0.75,
+        st.divider()
+        st.markdown("### 📈 Correlación Explícita: Asistencia ↔ Resultados Académicos")
+        st.caption(
+            "Análisis agregado por tramos de asistencia y por curso/colegio para ver con claridad cuánto impacta la asistencia en el logro académico."
         )
-        fig_sc.add_vline(x=85, line_dash="dash", line_color=ROJO_CRITICO, annotation_text="Asistencia 85%")
-        fig_sc.add_hline(y=60, line_dash="dash", line_color=AMBAR_ALERTA, annotation_text="Acierto 60%")
-        fig_sc.update_layout(
-            height=460,
-            margin=dict(l=10, r=20, t=30, b=30),
-            xaxis=dict(range=[0, 102], ticksuffix="%", gridcolor="#E2E8F0"),
-            yaxis=dict(range=[0, 102], ticksuffix="%", gridcolor="#E2E8F0"),
-            plot_bgcolor="#FFFFFF",
-            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0, title=""),
-        )
-        st.plotly_chart(fig_sc, use_container_width=True)
 
+        # Cálculos estadísticos explícitos (Pearson r y pendiente lineal por cada +10% de asistencia)
+        x_vals = df_sc["asistencia_pct"].astype(float)
+        y_vals = df_sc["promedio_acierto"].astype(float)
+        r_pearson = float(x_vals.corr(y_vals)) if len(df_sc) >= 3 and x_vals.std() > 0 and y_vals.std() > 0 else None
+        slope_10 = None
+        if r_pearson is not None and x_vals.var() > 0:
+            slope = float(((x_vals - x_vals.mean()) * (y_vals - y_vals.mean())).sum() / ((x_vals - x_vals.mean()) ** 2).sum())
+            slope_10 = slope * 10.0
+
+        def _clasificar_tramo_asist(v: float) -> str:
+            if v < 75:
+                return "1. 🔴 Crítica (<75%)"
+            if v < 85:
+                return "2. 🟠 Baja (75% - 84.9%)"
+            if v < 93:
+                return "3. 🟡 Regular (85% - 92.9%)"
+            return "4. 🟢 Destacada (≥93%)"
+
+        df_sc["tramo_asist"] = df_sc["asistencia_pct"].apply(_clasificar_tramo_asist)
+        tramo_order = [
+            "1. 🔴 Crítica (<75%)",
+            "2. 🟠 Baja (75% - 84.9%)",
+            "3. 🟡 Regular (85% - 92.9%)",
+            "4. 🟢 Destacada (≥93%)",
+        ]
+        tramo_agg = df_sc.groupby("tramo_asist", as_index=False).agg(
+            Estudiantes=("rut_normalizado", "count"),
+            Acierto_Prom=("promedio_acierto", "mean"),
+            Insuf_Prom=("eval_insuficientes", "mean"),
+            Asist_Prom=("asistencia_pct", "mean"),
+        )
+        # % Riesgo lector por tramo (solo donde hay dato de lectura)
+        lec_tr = df_sc.dropna(subset=["riesgo_lector"]).groupby("tramo_asist", as_index=False).agg(
+            con_lec=("riesgo_lector", "count"),
+            en_riesgo=("riesgo_lector", lambda s: int((s == True).sum())),
+        )
+        if not lec_tr.empty:
+            lec_tr["Pct_Riesgo_Lector"] = (100.0 * lec_tr["en_riesgo"] / lec_tr["con_lec"]).round(1)
+            tramo_agg = tramo_agg.merge(lec_tr[["tramo_asist", "Pct_Riesgo_Lector"]], on="tramo_asist", how="left")
+        else:
+            tramo_agg["Pct_Riesgo_Lector"] = None
+
+        tramo_agg["orden"] = tramo_agg["tramo_asist"].apply(lambda t: tramo_order.index(t) if t in tramo_order else 99)
+        tramo_agg = tramo_agg.sort_values("orden").drop(columns=["orden"]).reset_index(drop=True)
+        tramo_agg["Acierto_Prom"] = tramo_agg["Acierto_Prom"].round(1)
+        tramo_agg["Insuf_Prom"] = tramo_agg["Insuf_Prom"].round(2)
+        tramo_agg["Asist_Prom"] = tramo_agg["Asist_Prom"].round(1)
+
+        # Diagnóstico explícito a nivel de curso
+        es_un_col_360 = df_sc["colegio"].nunique() == 1
+        cur_corr = df_sc.groupby(["colegio", "curso"], as_index=False).agg(
+            Estudiantes=("rut_normalizado", "count"),
+            Asist_Prom=("asistencia_pct", "mean"),
+            Acierto_Prom=("promedio_acierto", "mean"),
+            Insuf_Prom=("eval_insuficientes", "mean"),
+        )
+        cur_corr = cur_corr[cur_corr["Estudiantes"] >= 3].copy()
+        cur_corr["Asist_Prom"] = cur_corr["Asist_Prom"].round(1)
+        cur_corr["Acierto_Prom"] = cur_corr["Acierto_Prom"].round(1)
+        cur_corr["Insuf_Prom"] = cur_corr["Insuf_Prom"].round(2)
+        cur_corr["colegio_corto"] = cur_corr["colegio"].apply(lambda x: _acortar_etiqueta(x, 22))
+        cur_corr["etiqueta_curso"] = (
+            cur_corr["curso"].astype(str)
+            if es_un_col_360
+            else (cur_corr["colegio_corto"] + " · " + cur_corr["curso"].astype(str))
+        )
+
+        def _diag_curso(r):
+            if r["Asist_Prom"] < 85 and r["Acierto_Prom"] < 60:
+                return "🚨 Doble Foco (Asistencia + Acierto)"
+            if r["Asist_Prom"] >= 85 and r["Acierto_Prom"] < 60:
+                return "⚠️ Foco Pedagógico (Asisten, pero rinden bajo)"
+            if r["Asist_Prom"] < 85 and r["Acierto_Prom"] >= 60:
+                return "🟡 Foco Asistencia (Rinden bien, pero faltan)"
+            return "🟢 Consolidado"
+
+        if not cur_corr.empty:
+            cur_corr["Diagnóstico"] = cur_corr.apply(_diag_curso, axis=1)
+
+        # Tarjetas de Hallazgos Explícitos de Correlación
+        r_cur = (
+            float(cur_corr["Asist_Prom"].corr(cur_corr["Acierto_Prom"]))
+            if len(cur_corr) >= 3 and cur_corr["Asist_Prom"].std() > 0 and cur_corr["Acierto_Prom"].std() > 0
+            else r_pearson
+        )
+        r_ref = r_cur if r_cur is not None else 0.0
+        fuerza_r = (
+            "Relación positiva fuerte" if r_ref >= 0.5
+            else ("Relación positiva moderada" if r_ref >= 0.25
+                  else ("Relación positiva leve" if r_ref >= 0.1 else "Relación débil o nula"))
+        )
+
+        row_dest = tramo_agg[tramo_agg["tramo_asist"].str.contains("Destacada")]
+        row_crit = tramo_agg[tramo_agg["tramo_asist"].str.contains("Crítica")]
+        brecha_tr_txt = "—"
+        brecha_tr_det = "Faltan datos en tramos extremos"
+        if not row_dest.empty and not row_crit.empty:
+            ac_d = float(row_dest.iloc[0]["Acierto_Prom"])
+            ac_c = float(row_crit.iloc[0]["Acierto_Prom"])
+            diff_dc = ac_d - ac_c
+            brecha_tr_txt = f"{diff_dc:+.1f} pts de acierto"
+            brecha_tr_det = f"Asist. ≥93%: <b>{ac_d:.1f}%</b> vs Crítica <75%: <b>{ac_c:.1f}%</b>"
+
+        n_doble_cur = int((cur_corr["Diagnóstico"] == "🚨 Doble Foco (Asistencia + Acierto)").sum()) if not cur_corr.empty else 0
+        n_ped_cur = int((cur_corr["Diagnóstico"] == "⚠️ Foco Pedagógico (Asisten, pero rinden bajo)").sum()) if not cur_corr.empty else 0
+
+        ic1, ic2, ic3, ic4 = st.columns(4)
+        ic1.markdown(
+            _insight_card(
+                "📐 Correlación (r de Pearson)",
+                f"r = {r_ref:+.2f} ({fuerza_r})" if r_cur is not None else "Sin varianza suficiente",
+                f"Por cada <b>+10%</b> de asistencia, el acierto varía <b>{slope_10:+.1f} pts</b> en promedio."
+                if slope_10 is not None
+                else "Calculado sobre estudiantes cruzados.",
+                "#EFF6FF",
+                SEG_AZUL,
+                SEG_AZUL,
+            ),
+            unsafe_allow_html=True,
+        )
+        ic2.markdown(
+            _insight_card(
+                "⚡ Brecha Destacada vs Crítica",
+                brecha_tr_txt,
+                brecha_tr_det,
+                "#F0FDF4" if (not row_dest.empty and not row_crit.empty) else "#F8FAFC",
+                VERDE_OK,
+                VERDE_FUERTE,
+            ),
+            unsafe_allow_html=True,
+        )
+        ic3.markdown(
+            _insight_card(
+                "🚨 Cursos en Doble Foco",
+                f"{n_doble_cur} curso(s)",
+                "Asistencia promedio <85% y Acierto <60% (la inasistencia arrastra el logro).",
+                "#FEF2F2",
+                ROJO_CRITICO,
+                ROJO_CRITICO,
+            ),
+            unsafe_allow_html=True,
+        )
+        ic4.markdown(
+            _insight_card(
+                "⚠️ Cursos Foco Pedagógico",
+                f"{n_ped_cur} curso(s)",
+                "Asisten bien (≥85%), pero su acierto es <60% (oportunidad de intervención en aula).",
+                "#FFFBEB",
+                AMBAR_ALERTA,
+                "#B45309",
+            ),
+            unsafe_allow_html=True,
+        )
+
+        st.markdown("<div style='height:12px'></div>", unsafe_allow_html=True)
+
+        # GRÁFICO 1: Impacto Explícito por Tramo de Asistencia (Barras claras)
+        st.markdown("#### 📊 Impacto Explícito: % Acierto Promedio según Tramo de Asistencia")
+        tramo_colors_map = {
+            "1. 🔴 Crítica (<75%)": ROJO_CRITICO,
+            "2. 🟠 Baja (75% - 84.9%)": NARANJO_ALERTA,
+            "3. 🟡 Regular (85% - 92.9%)": AMBAR_ALERTA,
+            "4. 🟢 Destacada (≥93%)": VERDE_OK,
+        }
+        fig_tr_as = px.bar(
+            tramo_agg,
+            x="tramo_asist",
+            y="Acierto_Prom",
+            color="tramo_asist",
+            color_discrete_map=tramo_colors_map,
+            text=tramo_agg.apply(lambda r: f"{r['Acierto_Prom']:.1f}%<br>(n={int(r['Estudiantes']):,})".replace(",", "."), axis=1),
+            custom_data=["Estudiantes", "Insuf_Prom", "Asist_Prom"],
+        )
+        fig_tr_as.update_traces(
+            textposition="outside",
+            textfont=dict(size=13, color="#0F172A"),
+            cliponaxis=False,
+            hovertemplate=(
+                "<b>%{x}</b><br>"
+                "% Acierto promedio: <b>%{y:.1f}%</b><br>"
+                "Estudiantes: %{customdata[0]:,}<br>"
+                "Prom. eval. insuficientes: %{customdata[1]:.2f}<br>"
+                "Asistencia promedio del tramo: %{customdata[2]:.1f}%<extra></extra>"
+            ),
+        )
+        fig_tr_as.add_hline(y=60, line_dash="dash", line_width=2, line_color=SEG_AZUL, annotation_text="Meta 60%")
+        fig_tr_as.update_layout(
+            height=390,
+            margin=dict(l=10, r=20, t=40, b=30),
+            xaxis=dict(title="Tramo de Asistencia", tickfont=dict(size=12)),
+            yaxis=dict(range=[0, 108], title="% Acierto Promedio", ticksuffix="%", gridcolor="#E2E8F0"),
+            showlegend=False,
+            plot_bgcolor="#FFFFFF",
+            bargap=0.35,
+        )
+        st.plotly_chart(fig_tr_as, use_container_width=True)
+
+        # Tabla compacta por tramo
+        ref_dest_ac = float(row_dest.iloc[0]["Acierto_Prom"]) if not row_dest.empty else None
+        tbl_tr = tramo_agg.copy()
+        if ref_dest_ac is not None:
+            tbl_tr["vs Destacada"] = (tbl_tr["Acierto_Prom"] - ref_dest_ac).round(1)
+        tbl_tr = tbl_tr.rename(
+            columns={
+                "tramo_asist": "Tramo de Asistencia",
+                "Acierto_Prom": "% Acierto Prom.",
+                "Insuf_Prom": "Prom. Eval. Insuf.",
+                "Asist_Prom": "% Asist. Media",
+                "Pct_Riesgo_Lector": "% Riesgo Lector",
+            }
+        )
+        cols_tr_show = ["Tramo de Asistencia", "Estudiantes", "% Acierto Prom."]
+        if "vs Destacada" in tbl_tr.columns:
+            cols_tr_show.append("vs Destacada")
+        cols_tr_show.extend(["Prom. Eval. Insuf.", "% Riesgo Lector"])
+        st.dataframe(
+            tbl_tr[cols_tr_show],
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "% Acierto Prom.": st.column_config.ProgressColumn("% Acierto Prom.", format="%.1f%%", min_value=0, max_value=100),
+                "vs Destacada": st.column_config.NumberColumn("vs Asist. ≥93%", format="%+.1f pts"),
+                "% Riesgo Lector": st.column_config.ProgressColumn("% Riesgo Lector", format="%.1f%%", min_value=0, max_value=100),
+            },
+        )
+
+        # GRÁFICO 2: Correlación Agregada a Nivel de Cursos (o Colegios) con Línea de Tendencia
+        if not cur_corr.empty:
+            st.markdown("#### 🎯 Correlación Asistencia vs % Acierto a Nivel de Cursos / Colegios")
+            st.caption(
+                "Cada burbuja representa un curso completo (o un colegio completo), con línea de tendencia lineal y clasificación diagnóstica."
+            )
+            nivel_corr = "curso"
+            if not es_un_col_360:
+                nivel_corr = st.radio(
+                    "Nivel de agrupación:",
+                    options=["curso", "colegio"],
+                    format_func=lambda k: "📋 Por Curso (todos los colegios)" if k == "curso" else "🏫 Por Colegio (resumen red)",
+                    horizontal=True,
+                    key="sp_360_nivel_corr",
+                )
+
+            if nivel_corr == "colegio":
+                df_plot_c = df_sc.groupby("colegio", as_index=False).agg(
+                    Estudiantes=("rut_normalizado", "count"),
+                    Asist_Prom=("asistencia_pct", "mean"),
+                    Acierto_Prom=("promedio_acierto", "mean"),
+                    Insuf_Prom=("eval_insuficientes", "mean"),
+                )
+                df_plot_c["Asist_Prom"] = df_plot_c["Asist_Prom"].round(1)
+                df_plot_c["Acierto_Prom"] = df_plot_c["Acierto_Prom"].round(1)
+                df_plot_c["etiqueta_curso"] = df_plot_c["colegio"].apply(lambda x: _acortar_etiqueta(x, 28))
+                df_plot_c["Diagnóstico"] = df_plot_c.apply(_diag_curso, axis=1)
+                show_txt_c = True
+            else:
+                df_plot_c = cur_corr.copy()
+                show_txt_c = len(df_plot_c) <= 22
+
+            fig_c = px.scatter(
+                df_plot_c,
+                x="Asist_Prom",
+                y="Acierto_Prom",
+                size="Estudiantes",
+                size_max=34 if nivel_corr == "colegio" else 26,
+                color="Diagnóstico",
+                text="etiqueta_curso" if show_txt_c else None,
+                color_discrete_map={
+                    "🚨 Doble Foco (Asistencia + Acierto)": ROJO_CRITICO,
+                    "⚠️ Foco Pedagógico (Asisten, pero rinden bajo)": AMBAR_ALERTA,
+                    "🟡 Foco Asistencia (Rinden bien, pero faltan)": NARANJO_ALERTA,
+                    "🟢 Consolidado": VERDE_OK,
+                },
+                custom_data=["etiqueta_curso", "Estudiantes", "Insuf_Prom"],
+                opacity=0.88,
+            )
+            if show_txt_c:
+                fig_c.update_traces(textposition="top center", textfont=dict(size=11, color="#0F172A"))
+            fig_c.update_traces(
+                hovertemplate=(
+                    "<b>%{customdata[0]}</b><br>"
+                    "% Asistencia: <b>%{x:.1f}%</b><br>"
+                    "% Acierto: <b>%{y:.1f}%</b><br>"
+                    "Estudiantes: %{customdata[1]:,}<extra></extra>"
+                )
+            )
+
+            # Línea de tendencia lineal explícita
+            if len(df_plot_c) >= 3 and df_plot_c["Asist_Prom"].var() > 0:
+                xc = df_plot_c["Asist_Prom"].astype(float)
+                yc = df_plot_c["Acierto_Prom"].astype(float)
+                m_c = float(((xc - xc.mean()) * (yc - yc.mean())).sum() / ((xc - xc.mean()) ** 2).sum())
+                b_c = float(yc.mean() - m_c * xc.mean())
+                r_c = float(xc.corr(yc))
+                x_line = [float(xc.min()), float(xc.max())]
+                y_line = [m_c * x_line[0] + b_c, m_c * x_line[1] + b_c]
+                fig_c.add_trace(
+                    go.Scatter(
+                        x=x_line,
+                        y=y_line,
+                        mode="lines",
+                        name=f"Tendencia lineal (r = {r_c:+.2f})",
+                        line=dict(color=SEG_AZUL, width=2.5, dash="dot"),
+                    )
+                )
+
+            # Cuadrantes sombreados
+            x_min_c = max(0, float(df_plot_c["Asist_Prom"].min()) - 6)
+            y_min_c = max(0, float(df_plot_c["Acierto_Prom"].min()) - 8)
+            fig_c.add_shape(
+                type="rect", x0=x_min_c, x1=85, y0=y_min_c, y1=60,
+                fillcolor="rgba(220, 38, 38, 0.07)", line_width=0, layer="below",
+            )
+            fig_c.add_shape(
+                type="rect", x0=85, x1=102, y0=60, y1=102,
+                fillcolor="rgba(22, 163, 74, 0.07)", line_width=0, layer="below",
+            )
+            fig_c.add_vline(x=85, line_dash="dash", line_color=ROJO_CRITICO, annotation_text="Asistencia 85%")
+            fig_c.add_hline(y=60, line_dash="dash", line_color=AMBAR_ALERTA, annotation_text="Acierto 60%")
+            fig_c.update_layout(
+                height=480,
+                margin=dict(l=10, r=20, t=40, b=35),
+                xaxis=dict(range=[x_min_c, 102], title="% Asistencia Promedio", ticksuffix="%", gridcolor="#E2E8F0"),
+                yaxis=dict(range=[y_min_c, 102], title="% Acierto Promedio", ticksuffix="%", gridcolor="#E2E8F0"),
+                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0, title=""),
+                plot_bgcolor="#FFFFFF",
+            )
+            st.plotly_chart(fig_c, use_container_width=True)
+
+            with st.expander("📋 Ver tabla de diagnóstico por curso (Doble Foco vs Foco Pedagógico)", expanded=False):
+                tbl_diag = cur_corr.sort_values(["Acierto_Prom", "Asist_Prom"], ascending=[True, True]).rename(
+                    columns={
+                        "colegio": "Colegio",
+                        "curso": "Curso",
+                        "Asist_Prom": "% Asistencia",
+                        "Acierto_Prom": "% Acierto",
+                        "Insuf_Prom": "Prom. Insuf.",
+                    }
+                )[["Diagnóstico", "Colegio", "Curso", "Estudiantes", "% Asistencia", "% Acierto", "Prom. Insuf."]]
+                st.dataframe(
+                    tbl_diag,
+                    use_container_width=True,
+                    hide_index=True,
+                    height=340,
+                    column_config={
+                        "% Asistencia": st.column_config.ProgressColumn("% Asistencia", format="%.1f%%", min_value=0, max_value=100),
+                        "% Acierto": st.column_config.ProgressColumn("% Acierto", format="%.1f%%", min_value=0, max_value=100),
+                    },
+                )
+                st.download_button(
+                    "⬇️ Descargar diagnóstico por curso (CSV)",
+                    data=tbl_diag.to_csv(index=False).encode("utf-8-sig"),
+                    file_name="seg_panel_correlacion_cursos.csv",
+                    mime="text/csv",
+                )
+
+    st.divider()
+    st.markdown("#### 👤 Detalle Individual por Estudiante (Cruce 360°)")
     df_tbl = df_f.sort_values(["n_alertas", "promedio_acierto", "asistencia_pct"], ascending=[False, True, True]).rename(
         columns={
             "n_alertas": "Alertas",
