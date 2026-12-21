@@ -105,6 +105,7 @@ from src.schedule_importer import (
     analizar_excel_horarios_docentes,
     importar_horarios_docentes_a_db,
 )
+from src.seg_panel import render_seg_panel_nativo
 from src.solver import generar_horario_ortools
 
 # --- Identidad visual institucional Fundación SEG ---
@@ -455,119 +456,11 @@ def _render_modulo_administracion(estado_bd: Dict) -> None:
     )
 
     tab_paneles, tab_red, tab_colegios = st.tabs(
-        ["📈 Paneles (SEG-Panel y más)", "🏫 Resumen Operativo de la Red", "⚙️ Colegios y Accesos"]
+        ["📈 SEG-Panel (Seguimiento Educativo)", "🏫 Resumen Operativo de la Red", "⚙️ Colegios y Accesos"]
     )
 
     with tab_paneles:
-        paneles = listar_paneles_admin(solo_activos=True)
-        if paneles:
-            opciones_p = [f"{p.get('icono') or '📊'} {p['nombre']}" for p in paneles]
-            idx_sel = 0
-            if len(paneles) > 1:
-                sel_lbl = st.radio(
-                    "Selecciona el panel a visualizar:",
-                    options=opciones_p,
-                    horizontal=True,
-                    key="radio_panel_admin",
-                )
-                idx_sel = opciones_p.index(sel_lbl)
-            panel_act = paneles[idx_sel]
-            url_panel = (panel_act.get("url") or "").strip()
-
-            c_desc, c_alto, c_link = st.columns([3.2, 1.3, 1.3])
-            with c_desc:
-                st.markdown(f"### {panel_act.get('icono') or '📊'} {panel_act['nombre']}")
-                if panel_act.get("descripcion"):
-                    st.caption(panel_act["descripcion"])
-            with c_alto:
-                alto_panel = st.selectbox(
-                    "Alto de vista",
-                    options=[760, 900, 1100, 1300],
-                    index=1,
-                    format_func=lambda v: f"{v} px",
-                    key="alto_iframe_panel",
-                )
-            with c_link:
-                st.markdown("<div style='height:26px'></div>", unsafe_allow_html=True)
-                if url_panel:
-                    st.link_button("🔗 Abrir en pestaña nueva", url_panel, use_container_width=True)
-
-            if url_panel:
-                components.iframe(url_panel, height=alto_panel, scrolling=True)
-            else:
-                st.info(
-                    f"Todavía no hay una dirección web configurada para **{panel_act['nombre']}**. "
-                    "Pégala aquí una sola vez (por ejemplo tu enlace de Vercel de SEG-Panel) y quedará guardada en Supabase para todo el equipo."
-                )
-                with st.form(f"form_url_rapida_{panel_act['id']}"):
-                    url_in = st.text_input(
-                        "Dirección web pública del panel",
-                        placeholder="Pega aquí el enlace completo de tu panel en Vercel o web",
-                    )
-                    if st.form_submit_button("💾 Guardar enlace y cargar panel", type="primary"):
-                        u_clean = url_in.strip()
-                        if not u_clean.startswith(("http://", "https://")):
-                            st.error("El enlace debe comenzar con http:// o https://.")
-                        else:
-                            actualizar_panel_admin(
-                                panel_act["id"],
-                                panel_act["nombre"],
-                                u_clean,
-                                panel_act.get("descripcion", ""),
-                                panel_act.get("icono", "📊"),
-                            )
-                            st.success("Enlace guardado. Cargando panel...")
-                            st.rerun()
-
-        st.divider()
-        with st.expander("⚙️ Administrar paneles (editar enlaces o agregar nuevos paneles)", expanded=not paneles):
-            t_ed_p, t_new_p = st.tabs(["✏️ Editar / Eliminar panel", "➕ Agregar nuevo panel"])
-            with t_ed_p:
-                if not paneles:
-                    st.info("Aún no hay paneles registrados.")
-                else:
-                    mapa_p = {p["nombre"]: p for p in paneles}
-                    nom_p_sel = st.selectbox("Panel a editar", options=list(mapa_p.keys()), key="sel_ed_panel")
-                    p_obj = mapa_p[nom_p_sel]
-                    with st.form("form_editar_panel_admin"):
-                        c1, c2 = st.columns([3, 1])
-                        n_nom = c1.text_input("Nombre del panel", value=p_obj["nombre"])
-                        n_ico = c2.text_input("Ícono", value=p_obj.get("icono") or "📊")
-                        n_url = st.text_input(
-                            "Enlace del panel",
-                            value=p_obj.get("url") or "",
-                            placeholder="Pega aquí el enlace completo del panel",
-                        )
-                        n_desc = st.text_input("Descripción breve", value=p_obj.get("descripcion") or "")
-                        b_g, b_e = st.columns([3, 1])
-                        if b_g.form_submit_button("💾 Guardar panel", type="primary", use_container_width=True):
-                            if not n_nom.strip():
-                                st.error("El nombre no puede estar vacío.")
-                            else:
-                                actualizar_panel_admin(p_obj["id"], n_nom, n_url, n_desc, n_ico)
-                                st.success("Panel actualizado.")
-                                st.rerun()
-                        if b_e.form_submit_button("🗑️ Eliminar", use_container_width=True):
-                            eliminar_panel_admin(p_obj["id"])
-                            st.success("Panel eliminado.")
-                            st.rerun()
-            with t_new_p:
-                with st.form("form_nuevo_panel_admin"):
-                    c1, c2 = st.columns([3, 1])
-                    add_nom = c1.text_input("Nombre del nuevo panel", placeholder="Ej. Panel Financiero / Asistencia")
-                    add_ico = c2.text_input("Ícono", value="📊")
-                    add_url = st.text_input("Enlace público del panel", placeholder="Pega aquí el enlace completo")
-                    add_desc = st.text_input("Descripción breve", placeholder="Ej. Reporte mensual de gestión")
-                    if st.form_submit_button("➕ Agregar panel a Administración", type="primary", use_container_width=True):
-                        if not add_nom.strip():
-                            st.error("Escribe un nombre para el panel.")
-                        else:
-                            try:
-                                crear_panel_admin(add_nom, add_url, add_desc, add_ico)
-                                st.success(f"Panel **{add_nom.strip()}** agregado.")
-                                st.rerun()
-                            except Exception as ex:
-                                st.error(f"No se pudo agregar: {ex}")
+        render_seg_panel_nativo()
 
     with tab_red:
         c_tit_r, c_ref_r = st.columns([3.5, 1])
