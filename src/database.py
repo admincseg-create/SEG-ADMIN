@@ -348,12 +348,18 @@ def _obtener_seg_panel_url_default() -> str:
 
 
 def listar_paneles_admin(solo_activos: bool = True) -> List[Dict]:
-    with get_master_connection() as conn:
-        q = "SELECT * FROM paneles_admin"
-        if solo_activos:
-            q += " WHERE activo = 1"
-        q += " ORDER BY orden ASC, id ASC"
-        return [dict(r) for r in conn.execute(q).fetchall()]
+    q = "SELECT * FROM paneles_admin"
+    if solo_activos:
+        q += " WHERE activo = 1"
+    q += " ORDER BY orden ASC, id ASC"
+    try:
+        with get_master_connection() as conn:
+            return [dict(r) for r in conn.execute(q).fetchall()]
+    except Exception:
+        # Auto-repara si la sesión estaba abierta antes de crear la tabla paneles_admin
+        init_master_db()
+        with get_master_connection() as conn:
+            return [dict(r) for r in conn.execute(q).fetchall()]
 
 
 def crear_panel_admin(nombre: str, url: str, descripcion: str = "", icono: str = "📊") -> Dict:

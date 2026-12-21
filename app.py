@@ -657,9 +657,9 @@ def _render_modulo_administracion(estado_bd: Dict) -> None:
 def _render_acceso_colegio() -> Dict:
     """Enrutador principal: Inicio unificado -> Gestión de Colegios o Administración."""
     try:
-        if not st.session_state.get("_master_db_init_ok"):
+        if st.session_state.get("_master_db_init_v") != 2:
             init_master_db()
-            st.session_state["_master_db_init_ok"] = True
+            st.session_state["_master_db_init_v"] = 2
         estado_bd = st.session_state.get("_estado_bd_cache")
         if not estado_bd or not estado_bd.get("conectado"):
             estado_bd = verificar_estado_bd()
