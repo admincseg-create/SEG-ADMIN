@@ -349,8 +349,21 @@ def _render_tab_evaluaciones() -> None:
                     unsafe_allow_html=True,
                 )
 
-    # 2. HALLAZGOS CLAVE (Datos importantes automáticos)
-    col_agg = df_f.groupby("colegio", as_index=False).agg(
+    # Detectar si estamos en Modo Zoom Colegio (1 colegio) vs Modo Red (2+ colegios)
+    colegios_unicos = df_f["colegio"].dropna().unique().tolist()
+    es_un_colegio = len(colegios_unicos) == 1
+    nombre_col_zoom = colegios_unicos[0] if es_un_colegio else ""
+
+    if es_un_colegio:
+        st.info(
+            f"🏫 **Vista Detallada del Colegio: {nombre_col_zoom}** — Los gráficos y mapas de calor se adaptaron a **Cursos, Asignaturas y Evaluaciones** de este establecimiento. Selecciona 2 o más colegios (o limpia el filtro) para volver a la vista comparativa de la red."
+        )
+
+    # 2. HALLAZGOS CLAVE (adaptados a Cursos si es 1 colegio, o a Colegios si es vista de Red)
+    eje_resumen = "curso" if es_un_colegio else "colegio"
+    eje_resumen_lbl = "Curso" if es_un_colegio else "Colegio"
+
+    col_agg = df_f.groupby(eje_resumen, as_index=False).agg(
         total_reg=("total_registros", "sum"),
         total_rind=("total_rindio", "sum"),
         total_no=("total_no_rindio", "sum"),
@@ -384,12 +397,14 @@ def _render_tab_evaluaciones() -> None:
             asig_crit_txt = f"{asig_peor['asignatura']} ({asig_peor['ac_pct']:.1f}%)"
             asig_crit_det = f"Diferencia vs meta ({meta_acierto}%): {asig_peor['ac_pct'] - meta_acierto:+.1f} pts"
 
-        st.markdown("#### 📌 Hallazgos Clave del Periodo")
+        st.markdown(
+            f"#### 📌 Hallazgos Clave {'del Colegio' if es_un_colegio else 'de la Red'}"
+        )
         i1, i2, i3, i4 = st.columns(4)
         i1.markdown(
             _insight_card(
-                "🏆 Mejor Desempeño",
-                _acortar_etiqueta(mejor["colegio"], 28),
+                f"🏆 Mejor {eje_resumen_lbl}",
+                _acortar_etiqueta(mejor[eje_resumen], 28),
                 f"<b>{mejor['acierto_pct']:.1f}% acierto</b> · {mejor['pct_insuf']:.1f}% insuficiente"
                 if pd.notna(mejor["pct_insuf"])
                 else f"<b>{mejor['acierto_pct']:.1f}% acierto</b>",
@@ -401,8 +416,8 @@ def _render_tab_evaluaciones() -> None:
         )
         i2.markdown(
             _insight_card(
-                "🚨 Principal Foco Crítico",
-                _acortar_etiqueta(peor["colegio"], 28),
+                f"🚨 {eje_resumen_lbl} Más Crítico",
+                _acortar_etiqueta(peor[eje_resumen], 28),
                 f"<b>{peor['acierto_pct']:.1f}% acierto</b> · {peor['pct_insuf']:.1f}% insuficiente"
                 if pd.notna(peor["pct_insuf"])
                 else f"<b>{peor['acierto_pct']:.1f}% acierto</b>",
@@ -425,9 +440,9 @@ def _render_tab_evaluaciones() -> None:
         )
         i4.markdown(
             _insight_card(
-                "↔️ Brecha en la Red",
+                "↔️ Brecha Interna" if es_un_colegio else "↔️ Brecha en la Red",
                 f"{brecha_pp:.1f} pts porcentuales",
-                f"{bajo_meta_cnt} de {len(valid_cols)} colegio(s) bajo la meta de {meta_acierto}%",
+                f"{bajo_meta_cnt} de {len(valid_cols)} {'curso(s)' if es_un_colegio else 'colegio(s)'} bajo la meta de {meta_acierto}%",
                 "#EFF6FF",
                 SEG_AZUL,
                 SEG_AZUL,
@@ -437,9 +452,9 @@ def _render_tab_evaluaciones() -> None:
 
     st.markdown("<div style='height:14px'></div>", unsafe_allow_html=True)
 
-    # 3. TABLA RESUMEN EJECUTIVA POR COLEGIO (con barras visuales)
+    # 3. TABLA RESUMEN EJECUTIVA (por Curso si es 1 colegio, por Colegio si es Red)
     if not valid_cols.empty:
-        st.markdown("#### 📋 Resumen Ejecutivo por Colegio")
+        st.markdown(f"#### 📋 Resumen Ejecutivo por {eje_resumen_lbl}")
         res_tbl = valid_cols.copy()
         res_tbl["Semáforo"] = res_tbl.apply(
             lambda r: "🔴 Crítico"
@@ -456,8 +471,8 @@ def _render_tab_evaluaciones() -> None:
         res_tbl["% Bueno/MB"] = res_tbl["pct_mb_b"].round(1)
         res_tbl["% Insuficiente"] = res_tbl["pct_insuf"].round(1)
         res_tbl = res_tbl.rename(
-            columns={"colegio": "Colegio", "total_rind": "Rindieron", "total_no": "No Rindieron"}
-        )[["Semáforo", "Colegio", "% Acierto", "Brecha Meta", "% Bueno/MB", "% Insuficiente", "Rindieron", "No Rindieron"]]
+            columns={eje_resumen: eje_resumen_lbl, "total_rind": "Rindieron", "total_no": "No Rindieron"}
+        )[["Semáforo", eje_resumen_lbl, "% Acierto", "Brecha Meta", "% Bueno/MB", "% Insuficiente", "Rindieron", "No Rindieron"]]
 
         st.dataframe(
             res_tbl,
@@ -479,13 +494,21 @@ def _render_tab_evaluaciones() -> None:
 
     st.divider()
 
-    # 4. GRÁFICOS DE ANCHO COMPLETO (uno debajo del otro para máxima claridad)
+    # 4. GRÁFICOS DE ANCHO COMPLETO (adaptados al modo Colegio vs Red)
+    dim_opts = ["curso", "asignatura", "nivel", "tipo_evaluacion"] if es_un_colegio else ["colegio", "asignatura", "nivel", "curso"]
+    dim_labels = {
+        "colegio": "🏫 Colegio",
+        "asignatura": "📚 Asignatura",
+        "nivel": "🎓 Nivel",
+        "curso": "📋 Curso",
+        "tipo_evaluacion": "📝 Tipo de Evaluación",
+    }
     dim = st.radio(
         "Dimensión de comparación en gráficos:",
-        options=["colegio", "asignatura", "nivel", "curso"],
-        format_func=lambda k: {"colegio": "🏫 Colegio", "asignatura": "📚 Asignatura", "nivel": "🎓 Nivel", "curso": "📋 Curso"}[k],
+        options=dim_opts,
+        format_func=lambda k: dim_labels[k],
         horizontal=True,
-        key="sp_ev_dim",
+        key="sp_ev_dim_col" if es_un_colegio else "sp_ev_dim_red",
     )
 
     agg = df_f.groupby(dim, as_index=False).agg(
@@ -610,42 +633,117 @@ def _render_tab_evaluaciones() -> None:
     else:
         st.info("Sin datos de Tramo para graficar.")
 
-    # GRÁFICO 3: Mapa de calor Colegio × Asignatura (escala calibrada 35%-85% rojo->ámbar->verde)
-    st.markdown("### 🔥 Mapa de Calor · % Acierto por Colegio × Asignatura")
-    st.caption("Rojo = bajo 50% · Ámbar = alrededor de 60% · Verde = sobre 70%.")
-    hm_agg = df_f.groupby(["colegio", "asignatura"], as_index=False).agg(
-        sum_acierto=("sum_acierto", "sum"),
-        cnt_acierto=("cnt_acierto", "sum"),
-    )
-    hm_agg = hm_agg[hm_agg["cnt_acierto"] > 0].copy()
-    if not hm_agg.empty:
-        hm_agg["colegio_corto"] = hm_agg["colegio"].apply(lambda x: _acortar_etiqueta(x, 30))
-        hm_agg["acierto_pct"] = (hm_agg["sum_acierto"] / hm_agg["cnt_acierto"]).round(1)
-        piv = hm_agg.pivot(index="colegio_corto", columns="asignatura", values="acierto_pct")
-        fig_hm = px.imshow(
-            piv,
-            text_auto=".1f",
-            color_continuous_scale=HEATMAP_COLORSCALE,
-            zmin=35,
-            zmax=85,
-            aspect="auto",
+    # GRÁFICO 3: Mapa de calor (específico del colegio si hay 1 colegio; comparativo de red si hay 2+)
+    if es_un_colegio:
+        st.markdown(f"### 🔥 Mapa de Calor del Colegio · Cursos × Asignatura × Evaluación")
+        st.caption(
+            "Rojo = bajo 50% · Ámbar = alrededor de 60% · Verde = sobre 70%. "
+            "Cambia la vista para analizar el cruce exacto por curso, asignatura y evaluación."
         )
-        fig_hm.update_traces(textfont=dict(size=14, color="#FFFFFF"))
-        fig_hm.update_layout(
-            height=max(320, 62 * len(piv.index) + 100),
-            margin=dict(l=10, r=20, t=25, b=35),
-            xaxis=dict(title="Asignatura", tickfont=dict(size=12)),
-            yaxis=dict(title="", tickfont=dict(size=13)),
-            coloraxis_colorbar=dict(title="% Acierto", ticksuffix="%"),
+        modo_hm_col = st.radio(
+            "Cruce del mapa de calor:",
+            options=["curso_asig_eval", "curso_asig", "nivel_eval", "asig_eval"],
+            format_func=lambda k: {
+                "curso_asig_eval": "📋 Curso × (Asignatura · Evaluación)",
+                "curso_asig": "📋 Curso × Asignatura",
+                "nivel_eval": "🎓 Nivel × Evaluación",
+                "asig_eval": "📚 Asignatura × Evaluación",
+            }[k],
+            horizontal=True,
+            key="sp_hm_modo_col",
         )
-        st.plotly_chart(fig_hm, use_container_width=True)
+        if modo_hm_col == "curso_asig_eval":
+            hm_agg = df_f.groupby(["curso", "asignatura", "tipo_evaluacion"], as_index=False).agg(
+                sum_acierto=("sum_acierto", "sum"), cnt_acierto=("cnt_acierto", "sum")
+            )
+            hm_agg = hm_agg[hm_agg["cnt_acierto"] > 0].copy()
+            if not hm_agg.empty:
+                hm_agg["col_eje"] = hm_agg["asignatura"].astype(str) + " · " + hm_agg["tipo_evaluacion"].astype(str)
+                hm_agg["acierto_pct"] = (hm_agg["sum_acierto"] / hm_agg["cnt_acierto"]).round(1)
+                piv = hm_agg.pivot(index="curso", columns="col_eje", values="acierto_pct")
+                x_lbl = "Asignatura · Evaluación"
+        elif modo_hm_col == "curso_asig":
+            hm_agg = df_f.groupby(["curso", "asignatura"], as_index=False).agg(
+                sum_acierto=("sum_acierto", "sum"), cnt_acierto=("cnt_acierto", "sum")
+            )
+            hm_agg = hm_agg[hm_agg["cnt_acierto"] > 0].copy()
+            if not hm_agg.empty:
+                hm_agg["acierto_pct"] = (hm_agg["sum_acierto"] / hm_agg["cnt_acierto"]).round(1)
+                piv = hm_agg.pivot(index="curso", columns="asignatura", values="acierto_pct")
+                x_lbl = "Asignatura"
+        elif modo_hm_col == "nivel_eval":
+            hm_agg = df_f.groupby(["nivel", "tipo_evaluacion"], as_index=False).agg(
+                sum_acierto=("sum_acierto", "sum"), cnt_acierto=("cnt_acierto", "sum")
+            )
+            hm_agg = hm_agg[hm_agg["cnt_acierto"] > 0].copy()
+            if not hm_agg.empty:
+                hm_agg["acierto_pct"] = (hm_agg["sum_acierto"] / hm_agg["cnt_acierto"]).round(1)
+                piv = hm_agg.pivot(index="nivel", columns="tipo_evaluacion", values="acierto_pct")
+                x_lbl = "Tipo de Evaluación"
+        else:
+            hm_agg = df_f.groupby(["asignatura", "tipo_evaluacion"], as_index=False).agg(
+                sum_acierto=("sum_acierto", "sum"), cnt_acierto=("cnt_acierto", "sum")
+            )
+            hm_agg = hm_agg[hm_agg["cnt_acierto"] > 0].copy()
+            if not hm_agg.empty:
+                hm_agg["acierto_pct"] = (hm_agg["sum_acierto"] / hm_agg["cnt_acierto"]).round(1)
+                piv = hm_agg.pivot(index="asignatura", columns="tipo_evaluacion", values="acierto_pct")
+                x_lbl = "Tipo de Evaluación"
+
+        if not hm_agg.empty:
+            fig_hm = px.imshow(
+                piv,
+                text_auto=".1f",
+                color_continuous_scale=HEATMAP_COLORSCALE,
+                zmin=35,
+                zmax=85,
+                aspect="auto",
+            )
+            fig_hm.update_traces(textfont=dict(size=12, color="#FFFFFF"))
+            fig_hm.update_layout(
+                height=max(360, min(920, 38 * len(piv.index) + 140)),
+                margin=dict(l=10, r=20, t=25, b=60),
+                xaxis=dict(title=x_lbl, tickfont=dict(size=11), tickangle=-25),
+                yaxis=dict(title="", tickfont=dict(size=12)),
+                coloraxis_colorbar=dict(title="% Acierto", ticksuffix="%"),
+            )
+            st.plotly_chart(fig_hm, use_container_width=True)
+    else:
+        st.markdown("### 🔥 Mapa de Calor de la Red · % Acierto por Colegio × Asignatura")
+        st.caption("Rojo = bajo 50% · Ámbar = alrededor de 60% · Verde = sobre 70%.")
+        hm_agg = df_f.groupby(["colegio", "asignatura"], as_index=False).agg(
+            sum_acierto=("sum_acierto", "sum"),
+            cnt_acierto=("cnt_acierto", "sum"),
+        )
+        hm_agg = hm_agg[hm_agg["cnt_acierto"] > 0].copy()
+        if not hm_agg.empty:
+            hm_agg["colegio_corto"] = hm_agg["colegio"].apply(lambda x: _acortar_etiqueta(x, 30))
+            hm_agg["acierto_pct"] = (hm_agg["sum_acierto"] / hm_agg["cnt_acierto"]).round(1)
+            piv = hm_agg.pivot(index="colegio_corto", columns="asignatura", values="acierto_pct")
+            fig_hm = px.imshow(
+                piv,
+                text_auto=".1f",
+                color_continuous_scale=HEATMAP_COLORSCALE,
+                zmin=35,
+                zmax=85,
+                aspect="auto",
+            )
+            fig_hm.update_traces(textfont=dict(size=14, color="#FFFFFF"))
+            fig_hm.update_layout(
+                height=max(320, 62 * len(piv.index) + 100),
+                margin=dict(l=10, r=20, t=25, b=35),
+                xaxis=dict(title="Asignatura", tickfont=dict(size=12)),
+                yaxis=dict(title="", tickfont=dict(size=13)),
+                coloraxis_colorbar=dict(title="% Acierto", ticksuffix="%"),
+            )
+            st.plotly_chart(fig_hm, use_container_width=True)
 
     # 5. SECCIÓN VISUAL DE FOCOS CRÍTICOS (para priorizar cuando hay muchos cursos críticos)
     st.divider()
     st.markdown("### 🚨 Radar Visual de Focos Críticos (Colegio · Curso · Asignatura)")
     st.caption(
         "Resumen visual para detectar dónde se concentran los cursos críticos, qué 15 focos requieren intervención inmediata "
-        "y explorar el detalle filtrado por colegio."
+        "y explorar el detalle filtrado."
     )
     focos_raw = df_f.groupby(["colegio", "nivel", "curso", "asignatura", "tipo_evaluacion"], as_index=False).agg(
         Rindieron=("total_rindio", "sum"),
@@ -671,9 +769,14 @@ def _render_tab_evaluaciones() -> None:
 
     focos_raw["Semáforo"] = focos_raw.apply(_semaforo_fila, axis=1)
     focos_raw["colegio_corto"] = focos_raw["colegio"].apply(lambda x: _acortar_etiqueta(x, 22))
-    focos_raw["foco_label"] = (
-        focos_raw["colegio_corto"] + " · " + focos_raw["curso"].astype(str) + " · " + focos_raw["asignatura"].astype(str)
-    )
+    if es_un_colegio:
+        focos_raw["foco_label"] = (
+            focos_raw["curso"].astype(str) + " · " + focos_raw["asignatura"].astype(str) + " (" + focos_raw["tipo_evaluacion"].astype(str) + ")"
+        )
+    else:
+        focos_raw["foco_label"] = (
+            focos_raw["colegio_corto"] + " · " + focos_raw["curso"].astype(str) + " · " + focos_raw["asignatura"].astype(str)
+        )
 
     # 5A. Contadores visuales de Semáforo
     n_tot_f = len(focos_raw)
@@ -710,10 +813,16 @@ def _render_tab_evaluaciones() -> None:
         unsafe_allow_html=True,
     )
 
-    # 5B. Concentración de focos críticos por Colegio (barra horizontal apilada)
-    st.markdown("#### 🏫 ¿Dónde se concentran los cursos críticos? (Cantidad de cursos-ramo por colegio)")
-    conc = focos_raw.groupby(["colegio_corto", "Semáforo"], as_index=False).size().rename(columns={"size": "Cantidad"})
-    piv_conc = conc.pivot(index="colegio_corto", columns="Semáforo", values="Cantidad").fillna(0)
+    # 5B. Concentración de focos críticos (por Asignatura si es 1 colegio; por Colegio si es vista de Red)
+    eje_conc = "asignatura" if es_un_colegio else "colegio_corto"
+    tit_conc = (
+        "#### 📚 ¿En qué asignaturas se concentran los cursos críticos de este colegio?"
+        if es_un_colegio
+        else "#### 🏫 ¿Dónde se concentran los cursos críticos? (Cantidad de cursos-ramo por colegio)"
+    )
+    st.markdown(tit_conc)
+    conc = focos_raw.groupby([eje_conc, "Semáforo"], as_index=False).size().rename(columns={"size": "Cantidad"})
+    piv_conc = conc.pivot(index=eje_conc, columns="Semáforo", values="Cantidad").fillna(0)
     for col_s in ["🔴 Crítico", "🟡 Alerta", "🟢 OK"]:
         if col_s not in piv_conc.columns:
             piv_conc[col_s] = 0
@@ -740,7 +849,7 @@ def _render_tab_evaluaciones() -> None:
         barmode="stack",
         height=max(260, 48 * len(piv_conc.index) + 90),
         margin=dict(l=10, r=25, t=35, b=30),
-        xaxis=dict(title="Cantidad de Cursos × Asignatura × Evaluación", gridcolor="#E2E8F0"),
+        xaxis=dict(title="Cantidad de Cursos × Evaluación" if es_un_colegio else "Cantidad de Cursos × Asignatura × Evaluación", gridcolor="#E2E8F0"),
         yaxis=dict(title="", tickfont=dict(size=13)),
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
         plot_bgcolor="#FFFFFF",
@@ -959,7 +1068,11 @@ def _render_tab_lectura() -> None:
         unsafe_allow_html=True,
     )
 
-    agg_col = df_f.groupby("colegio", as_index=False).apply(
+    es_un_col_lec = df_f["colegio"].nunique() == 1
+    eje_lec = "curso" if es_un_col_lec else "colegio"
+    eje_lec_lbl = "Curso" if es_un_col_lec else "Colegio"
+
+    agg_col = df_f.groupby(eje_lec, as_index=False).apply(
         lambda g: pd.Series(
             {
                 "Evaluados": int(g["total_evaluados"].sum()),
@@ -971,7 +1084,7 @@ def _render_tab_lectura() -> None:
         ),
         include_groups=False,
     )
-    agg_col["etiqueta"] = agg_col["colegio"].apply(lambda x: _acortar_etiqueta(x, 30))
+    agg_col["etiqueta"] = agg_col[eje_lec].apply(lambda x: _acortar_etiqueta(x, 30))
 
     # Hallazgos clave Lectura
     if not agg_col.empty:
@@ -980,8 +1093,8 @@ def _render_tab_lectura() -> None:
         h1, h2 = st.columns(2)
         h1.markdown(
             _insight_card(
-                "🏆 Menor Riesgo Lector",
-                _acortar_etiqueta(mejor_r["colegio"], 34),
+                f"🏆 {eje_lec_lbl} con Menor Riesgo Lector",
+                _acortar_etiqueta(mejor_r[eje_lec], 34),
                 f"<b>{mejor_r['% En Riesgo']:.1f}% en riesgo</b> · {mejor_r['PPM Promedio']:.1f} PPM promedio",
                 "#F0FDF4",
                 VERDE_OK,
@@ -991,8 +1104,8 @@ def _render_tab_lectura() -> None:
         )
         h2.markdown(
             _insight_card(
-                "🚨 Mayor Riesgo Lector",
-                _acortar_etiqueta(peor_r["colegio"], 34),
+                f"🚨 {eje_lec_lbl} con Mayor Riesgo Lector",
+                _acortar_etiqueta(peor_r[eje_lec], 34),
                 f"<b>{peor_r['% En Riesgo']:.1f}% en riesgo</b> ({int(peor_r['En Riesgo'])} estudiantes) · {peor_r['PPM Promedio']:.1f} PPM",
                 "#FEF2F2",
                 ROJO_CRITICO,
@@ -1001,7 +1114,7 @@ def _render_tab_lectura() -> None:
             unsafe_allow_html=True,
         )
 
-    st.markdown("### 🚨 % de Estudiantes en Riesgo Lector por Colegio")
+    st.markdown(f"### 🚨 % de Estudiantes en Riesgo Lector por {eje_lec_lbl}")
     df_r_ord = agg_col.sort_values("% En Riesgo", ascending=True).copy()
     df_r_ord["Nivel"] = df_r_ord["% En Riesgo"].apply(
         lambda v: "🔴 Crítico (≥25%)" if v >= 25 else ("🟡 Alerta (15-24%)" if v >= 15 else "🟢 OK (<15%)")
@@ -1018,7 +1131,7 @@ def _render_tab_lectura() -> None:
             "🔴 Crítico (≥25%)": ROJO_CRITICO,
         },
         text=df_r_ord["% En Riesgo"].map(lambda v: f"  {v:.1f}%"),
-        custom_data=["colegio", "En Riesgo", "Evaluados", "PPM Promedio"],
+        custom_data=[eje_lec, "En Riesgo", "Evaluados", "PPM Promedio"],
     )
     fig_r.update_traces(
         textposition="outside",
@@ -1027,7 +1140,7 @@ def _render_tab_lectura() -> None:
         hovertemplate="<b>%{customdata[0]}</b><br>% En Riesgo: <b>%{x:.1f}%</b> (%{customdata[1]} de %{customdata[2]})<br>PPM: %{customdata[3]}<extra></extra>",
     )
     fig_r.update_layout(
-        height=max(340, 52 * len(df_r_ord) + 100),
+        height=max(340, min(720, 44 * len(df_r_ord) + 100)),
         margin=dict(l=10, r=70, t=35, b=30),
         xaxis=dict(range=[0, max(50, float(df_r_ord["% En Riesgo"].max()) + 15)], title="% En Riesgo", ticksuffix="%", gridcolor="#E2E8F0"),
         yaxis=dict(title="", tickfont=dict(size=13)),
@@ -1036,7 +1149,29 @@ def _render_tab_lectura() -> None:
     )
     st.plotly_chart(fig_r, use_container_width=True)
 
-    st.markdown("### 📖 Velocidad Lectora Promedio (PPM) por Colegio")
+    if es_un_col_lec and df_f["toma"].nunique() > 1:
+        st.markdown("### 🔥 Mapa de Calor del Colegio · % En Riesgo Lector (Curso × Toma)")
+        st.caption("Verde = bajo riesgo lector · Ámbar = alerta · Rojo = alto % en riesgo.")
+        piv_lec = df_f.pivot_table(index="curso", columns="toma", values="pct_en_riesgo", aggfunc="mean").round(1)
+        fig_hm_l = px.imshow(
+            piv_lec,
+            text_auto=".1f",
+            color_continuous_scale=[[0.0, "#15803D"], [0.35, "#4ADE80"], [0.6, "#F59E0B"], [1.0, "#DC2626"]],
+            zmin=0,
+            zmax=50,
+            aspect="auto",
+        )
+        fig_hm_l.update_traces(textfont=dict(size=12, color="#FFFFFF"))
+        fig_hm_l.update_layout(
+            height=max(320, min(780, 38 * len(piv_lec.index) + 110)),
+            margin=dict(l=10, r=20, t=25, b=35),
+            xaxis=dict(title="Toma", tickfont=dict(size=12)),
+            yaxis=dict(title="", tickfont=dict(size=12)),
+            coloraxis_colorbar=dict(title="% Riesgo", ticksuffix="%"),
+        )
+        st.plotly_chart(fig_hm_l, use_container_width=True)
+
+    st.markdown(f"### 📖 Velocidad Lectora Promedio (PPM) por {eje_lec_lbl}")
     df_ppm_ord = agg_col.sort_values("PPM Promedio", ascending=True)
     fig_ppm = px.bar(
         df_ppm_ord,
@@ -1046,7 +1181,7 @@ def _render_tab_lectura() -> None:
         text=df_ppm_ord["PPM Promedio"].map(lambda v: f"  {v:.1f} PPM"),
         color="PPM Promedio",
         color_continuous_scale=[[0.0, ROJO_CRITICO], [0.5, AMBAR_ALERTA], [1.0, VERDE_OK]],
-        custom_data=["colegio", "Precisión %", "Evaluados"],
+        custom_data=[eje_lec, "Precisión %", "Evaluados"],
     )
     fig_ppm.update_traces(
         textposition="outside",
@@ -1055,7 +1190,7 @@ def _render_tab_lectura() -> None:
         hovertemplate="<b>%{customdata[0]}</b><br>PPM: <b>%{x:.1f}</b><br>Precisión: %{customdata[1]}%<br>Evaluados: %{customdata[2]}<extra></extra>",
     )
     fig_ppm.update_layout(
-        height=max(340, 52 * len(df_ppm_ord) + 100),
+        height=max(340, min(720, 44 * len(df_ppm_ord) + 100)),
         margin=dict(l=10, r=85, t=30, b=30),
         xaxis=dict(range=[0, float(df_ppm_ord["PPM Promedio"].max()) * 1.18], title="Palabras por minuto (PPM)", gridcolor="#E2E8F0"),
         yaxis=dict(title="", tickfont=dict(size=13)),
@@ -1157,7 +1292,11 @@ def _render_tab_asistencia() -> None:
         unsafe_allow_html=True,
     )
 
-    agg_col = df_f.groupby("colegio", as_index=False).apply(
+    es_un_col_as = df_f["colegio"].nunique() == 1
+    eje_as = "curso" if es_un_col_as else "colegio"
+    eje_as_lbl = "Curso" if es_un_col_as else "Colegio"
+
+    agg_col = df_f.groupby(eje_as, as_index=False).apply(
         lambda g: pd.Series(
             {
                 "Estudiantes": int(g["total_estudiantes"].sum()),
@@ -1168,12 +1307,12 @@ def _render_tab_asistencia() -> None:
         ),
         include_groups=False,
     )
-    agg_col["etiqueta"] = agg_col["colegio"].apply(lambda x: _acortar_etiqueta(x, 30))
+    agg_col["etiqueta"] = agg_col[eje_as].apply(lambda x: _acortar_etiqueta(x, 30))
     agg_col["Estado"] = agg_col["% Asistencia"].apply(
         lambda v: "🟢 Sobre 85%" if v >= 85 else ("🟡 Alerta (80-84.9%)" if v >= 80 else "🔴 Crítico (<80%)")
     )
 
-    st.markdown("### 📅 % Asistencia Promedio por Colegio (Meta MINEDUC 85%)")
+    st.markdown(f"### 📅 % Asistencia Promedio por {eje_as_lbl} (Meta MINEDUC 85%)")
     df_as_ord = agg_col.sort_values("% Asistencia", ascending=True)
     fig_as = px.bar(
         df_as_ord,
@@ -1187,7 +1326,7 @@ def _render_tab_asistencia() -> None:
             "🔴 Crítico (<80%)": ROJO_CRITICO,
         },
         text=df_as_ord["% Asistencia"].map(lambda v: f"  {v:.1f}%"),
-        custom_data=["colegio", "Crítica (<85%)", "% Crítica (<85%)", "Estudiantes"],
+        custom_data=[eje_as, "Crítica (<85%)", "% Crítica (<85%)", "Estudiantes"],
     )
     fig_as.update_traces(
         textposition="outside",
@@ -1205,7 +1344,7 @@ def _render_tab_asistencia() -> None:
         annotation_font=dict(size=12, color=ROJO_CRITICO),
     )
     fig_as.update_layout(
-        height=max(340, 52 * len(df_as_ord) + 100),
+        height=max(340, min(720, 44 * len(df_as_ord) + 100)),
         margin=dict(l=10, r=70, t=35, b=30),
         xaxis=dict(range=[0, 108], title="% Asistencia", ticksuffix="%", gridcolor="#E2E8F0"),
         yaxis=dict(title="", tickfont=dict(size=13)),
