@@ -856,13 +856,16 @@ def _render_tab_evaluaciones() -> None:
     )
     st.plotly_chart(fig_conc, use_container_width=True)
 
-    # 5C. Matriz de Cuadrantes de Riesgo (% Acierto vs % Insuficiente)
+    # 5C. Matriz de Cuadrantes de Riesgo (% Acierto vs % Insuficiente invertido: Verde arriba-derecha, Rojo abajo-izquierda)
     df_quad = focos_raw.dropna(subset=["% Acierto", "% Insuficiente"]).copy()
     if not df_quad.empty:
         st.markdown("#### 🎯 Matriz de Priorización: % Acierto vs % Insuficiente")
         st.caption(
             "Cada burbuja es un curso-asignatura (tamaño = cantidad de estudiantes). "
-            "Los puntos en la zona roja superior izquierda son los focos más urgentes de intervenir."
+            "Arriba a la derecha (verde) están los cursos sobre la meta; abajo a la izquierda (rojo) los focos más urgentes de intervenir."
+        )
+        df_quad["Estado"] = df_quad["Semáforo"].map(
+            {"🟢 OK": "OK", "🟡 Alerta": "Alerta", "🔴 Crítico": "Crítico"}
         )
         fig_q = px.scatter(
             df_quad,
@@ -870,12 +873,13 @@ def _render_tab_evaluaciones() -> None:
             y="% Insuficiente",
             size="Rindieron",
             size_max=28,
-            color="Semáforo",
-            color_discrete_map={"🔴 Crítico": ROJO_CRITICO, "🟡 Alerta": AMBAR_ALERTA, "🟢 OK": VERDE_OK},
+            color="Estado",
+            category_orders={"Estado": ["OK", "Alerta", "Crítico"]},
+            color_discrete_map={"OK": VERDE_OK, "Alerta": AMBAR_ALERTA, "Crítico": ROJO_CRITICO},
             custom_data=["colegio", "curso", "asignatura", "tipo_evaluacion", "Rindieron"],
             opacity=0.82,
         )
-        # Sombrear cuadrante crítico (arriba-izquierda) y cuadrante meta (abajo-derecha)
+        # Sombrear cuadrante meta (arriba-derecha con eje Y invertido) y cuadrante crítico (abajo-izquierda)
         fig_q.add_shape(
             type="rect",
             x0=0,
@@ -892,12 +896,42 @@ def _render_tab_evaluaciones() -> None:
             x1=100,
             y0=0,
             y1=max_insuf,
-            fillcolor="rgba(22, 163, 74, 0.08)",
+            fillcolor="rgba(22, 163, 74, 0.09)",
             line_width=0,
             layer="below",
         )
-        fig_q.add_vline(x=meta_acierto, line_dash="dash", line_color=SEG_AZUL, annotation_text=f"Meta Acierto {meta_acierto}%")
-        fig_q.add_hline(y=max_insuf, line_dash="dash", line_color=ROJO_CRITICO, annotation_text=f"Máx Insuf. {max_insuf}%")
+        fig_q.add_annotation(
+            x=98,
+            y=3,
+            text="✅ ZONA META",
+            showarrow=False,
+            xanchor="right",
+            yanchor="top",
+            font=dict(size=12, color=VERDE_FUERTE),
+        )
+        fig_q.add_annotation(
+            x=3,
+            y=97,
+            text="🚨 ZONA CRÍTICA",
+            showarrow=False,
+            xanchor="left",
+            yanchor="bottom",
+            font=dict(size=12, color=ROJO_CRITICO),
+        )
+        fig_q.add_vline(
+            x=meta_acierto,
+            line_dash="dash",
+            line_color=SEG_AZUL,
+            annotation_text=f"Meta Acierto {meta_acierto}%",
+            annotation_position="top right",
+        )
+        fig_q.add_hline(
+            y=max_insuf,
+            line_dash="dash",
+            line_color=ROJO_CRITICO,
+            annotation_text=f"Máx Insuf. {max_insuf}%",
+            annotation_position="bottom right",
+        )
         fig_q.update_traces(
             hovertemplate=(
                 "<b>%{customdata[0]}</b><br>"
@@ -911,7 +945,7 @@ def _render_tab_evaluaciones() -> None:
             height=480,
             margin=dict(l=10, r=20, t=35, b=35),
             xaxis=dict(range=[0, 102], title="% Acierto (más alto es mejor →)", ticksuffix="%", gridcolor="#E2E8F0"),
-            yaxis=dict(range=[0, 102], title="% Insuficiente (más alto es más crítico ↑)", ticksuffix="%", gridcolor="#E2E8F0"),
+            yaxis=dict(range=[102, -2], title="% Insuficiente (menos insuficientes arriba ↑)", ticksuffix="%", gridcolor="#E2E8F0"),
             legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0, title=""),
             plot_bgcolor="#FFFFFF",
         )
