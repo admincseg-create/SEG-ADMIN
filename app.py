@@ -897,6 +897,7 @@ def construir_grilla_horario(
     bloque_almuerzo: int = None,
     etiqueta_almuerzo: str = "Almuerzo",
     bloques_ocultos: set = None,
+    compacto_electivos: bool = False,
 ) -> pd.DataFrame:
     ocultos_set = set(bloques_ocultos or set())
     bloques_clase = info_jornada["bloques"]
@@ -925,13 +926,16 @@ def construir_grilla_horario(
         if he["bloque"] not in matriz[dia_nom]:
             continue
         if modo == "curso" and filtro_id in he["curso_ids"]:
-            profs_txt = ", ".join(
-                f"{d['etiqueta_seccion']}: {d['profesor_nombre']}"
-                if d.get("etiqueta_seccion")
-                else d["profesor_nombre"]
-                for d in he["docentes"]
-            )
-            matriz[dia_nom][he["bloque"]] = f"🔀 {he['electivo_nombre']} ({profs_txt})"
+            if compacto_electivos:
+                matriz[dia_nom][he["bloque"]] = he["electivo_nombre"]
+            else:
+                profs_txt = ", ".join(
+                    f"{d['etiqueta_seccion']}: {d['profesor_nombre']}"
+                    if d.get("etiqueta_seccion")
+                    else d["profesor_nombre"]
+                    for d in he["docentes"]
+                )
+                matriz[dia_nom][he["bloque"]] = f"🔀 {he['electivo_nombre']} ({profs_txt})"
         elif modo == "profesor" and filtro_id in he["profesor_ids"]:
             doc_info = next((d for d in he["docentes"] if d["profesor_id"] == filtro_id), {})
             sec = doc_info.get("etiqueta_seccion", "")
@@ -1078,6 +1082,7 @@ def exportar_horarios_excel(
             df = construir_grilla_horario(
                 horario, info_jornada, "curso_id", c["id"], "curso", bloq_c, horario_electivos,
                 bloque_almuerzo=b_alm_c, etiqueta_almuerzo=etq_alm_c, bloques_ocultos=bloq_oc,
+                compacto_electivos=True,
             )
             df.to_excel(writer, sheet_name=c["nombre"][:31], index=False)
         for p in profesores:

@@ -364,14 +364,8 @@ def generar_pdf_entregable(
                     total_h += 1
             for he in horario_electivos:
                 if cid in he["curso_ids"]:
-                    profs_txt = ", ".join(
-                        f"{d['etiqueta_seccion']}: {d['profesor_nombre']}"
-                        if d.get("etiqueta_seccion")
-                        else d["profesor_nombre"]
-                        for d in he["docentes"]
-                    )
                     matriz[he["dia"]][he["bloque"]] = (
-                        f"ELECTIVO: {he['electivo_nombre']}\n({profs_txt})",
+                        he["electivo_nombre"],
                         "electivo",
                     )
                     total_h += 1
@@ -419,9 +413,9 @@ def generar_pdf_entregable(
                     doc_info = next((d for d in he["docentes"] if d["profesor_id"] == pid), {})
                     sec = doc_info.get("etiqueta_seccion", "")
                     cursos_txt = " + ".join(cu["curso_nombre"] for cu in he["cursos"])
-                    sec_txt = f" · {sec}" if sec else ""
+                    sec_txt = f" ({sec})" if sec else ""
                     matriz[he["dia"]][he["bloque"]] = (
-                        f"ELECTIVO: {he['electivo_nombre']}{sec_txt}\n({cursos_txt})",
+                        f"{he['electivo_nombre']}{sec_txt}\n({cursos_txt})",
                         "electivo",
                     )
                     total_h += 1
